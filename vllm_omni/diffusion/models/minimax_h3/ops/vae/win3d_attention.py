@@ -892,7 +892,7 @@ def _supports_any_device(_device: torch.device) -> bool:
     return True
 
 
-# SM80 (A100) tuned schedule: 0 register spills, 5.02 ms/L (152 TF/s, 88.9% Triton FA2 roofline).
+# SM80 (A100) tuned schedule: 0 register spills, 5.02 ms/L (152 TF/s, 88.9% unmasked dense Triton roofline).
 _SM80_TRITON_CONFIG = Win3DTritonConfig(
     bt_3d=8,
     bh_3d=4,
