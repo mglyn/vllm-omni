@@ -39,6 +39,7 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -46,6 +47,7 @@ logger = init_logger(__name__)
 _DEFAULT_TILE_LATENT = 16
 _SUPPORTED_HEAD_DIM = 64
 _SUPPORTED_MAX_REGISTERS = 16
+_RCP_LN2 = 1.4426950408889634
 
 
 @dataclass(frozen=True)
@@ -94,12 +96,16 @@ if HAS_TRITON:
         stride_ggx,
         stride_gr,
         stride_gd,
+        stride_ob,
+        stride_oh,
+        stride_on,
+        stride_od,
         t_lat,
         h_lat,
         w_lat,
         gh,
         gw,
-        sm_scale,
+        sm_scale_log2,
         win_w: tl.constexpr,
         n_reg: tl.constexpr,
         bh: tl.constexpr,
@@ -131,12 +137,9 @@ if HAS_TRITON:
         q_base = pid_bh * stride_qh
         k_base = pid_bh * stride_kh
         g_base = pid_bh * stride_gh
+        o_base = pid_bh * stride_oh
 
-        q_rot = tl.load(
-            q_rot_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
-            mask=q_valid[:, None],
-            other=0.0,
-        )
+        # Load q_reg first and consume it before loading q_rot to halve live Q register pressure.
         q_reg = tl.load(
             q_reg_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
             mask=q_valid[:, None],
@@ -209,13 +212,19 @@ if HAS_TRITON:
             kr = tl.load(k_reg_grid_ptr + og, mask=r_valid[:, None], other=0.0)
             vr = tl.load(v_reg_grid_ptr + og, mask=r_valid[:, None], other=0.0)
 
-        # Register-sink contribution (initialized into online-softmax state).
-        qk_r = tl.dot(q_reg, tl.trans(kr)).to(tl.float32) * sm_scale
+        # Register-sink contribution (initialized into online-softmax state in log2 domain).
+        qk_r = tl.dot(q_reg, tl.trans(kr)).to(tl.float32) * sm_scale_log2
         qk_r = tl.where(r_valid[None, :], qk_r, -float("inf"))
         m_i = tl.max(qk_r, axis=1)
-        p_r = tl.exp(qk_r - m_i[:, None])
+        p_r = tl.math.exp2(qk_r - m_i[:, None])
         l_i = tl.sum(p_r, axis=1)
         acc = tl.dot(p_r.to(vr.dtype), vr).to(tl.float32)
+
+        q_rot = tl.load(
+            q_rot_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
 
         # Union spatial bounding box of patch keys required by this bh x bw query tile.
         ky0 = tl.minimum(tl.maximum(ty * bh - half_lo, 0), max_y0)
@@ -248,7 +257,7 @@ if HAS_TRITON:
                 other=0.0,
             )
 
-            qk = tl.dot(q_rot, tl.trans(k_blk)).to(tl.float32) * sm_scale
+            qk = tl.dot(q_rot, tl.trans(k_blk)).to(tl.float32) * sm_scale_log2
             allowed = (
                 k_in[None, :]
                 & (ky[None, :] >= y0_q[:, None])
@@ -259,18 +268,144 @@ if HAS_TRITON:
             qk = tl.where(allowed, qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            alpha = tl.exp(m_i - m_ij)
-            p = tl.exp(qk - m_ij[:, None])
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p.to(v_blk.dtype), v_blk)
             m_i = m_ij
 
         out_val = (acc / l_i[:, None]).to(out_ptr.dtype.element_ty)
         tl.store(
-            out_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
+            out_ptr + o_base + q_idx[:, None] * stride_on + offs_d[None, :] * stride_od,
             out_val,
             mask=q_valid[:, None],
         )
+
+    @triton.jit
+    def _qkv_patch_qk_norm_rope_kernel(
+        qkv_ptr,
+        cos_full_ptr,
+        sin_full_ptr,
+        cos_qreg_ptr,
+        sin_qreg_ptr,
+        qp_rot_ptr,
+        qp_reg_ptr,
+        kp_rot_ptr,
+        vp_ptr,
+        kp_norm_ptr,
+        stride_qkv_n,
+        stride_qkv_h,
+        stride_cos_n,
+        stride_out_h,
+        stride_out_n,
+        stride_kn_n,
+        stride_kn_h,
+        n_p,
+        eps_q,
+        eps_k,
+        block_n: tl.constexpr,
+        head_dim: tl.constexpr,
+        rot_half: tl.constexpr,
+        rot_pow2: tl.constexpr,
+        pass_dim: tl.constexpr,
+        pass_pow2: tl.constexpr,
+        has_pass: tl.constexpr,
+    ):
+        """Fused QK unit-RMSNorm + full/qreg half-split RoPE + [B,N,H,D]->[B,H,N,D] layout split."""
+        pid_n = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_n = pid_n * block_n + tl.arange(0, block_n)
+        n_valid = offs_n < n_p
+
+        offs_r = tl.arange(0, rot_pow2)
+        r_valid = offs_r < rot_half
+        mr = n_valid[:, None] & r_valid[None, :]
+
+        base_qkv = offs_n[:, None] * stride_qkv_n + pid_h * stride_qkv_h
+        q1_raw = tl.load(qkv_ptr + base_qkv + offs_r[None, :], mask=mr, other=0.0).to(tl.float32)
+        q2_raw = tl.load(qkv_ptr + base_qkv + (rot_half + offs_r[None, :]), mask=mr, other=0.0).to(tl.float32)
+        k1_raw = tl.load(qkv_ptr + base_qkv + (head_dim + offs_r[None, :]), mask=mr, other=0.0).to(tl.float32)
+        k2_raw = tl.load(qkv_ptr + base_qkv + (head_dim + rot_half + offs_r[None, :]), mask=mr, other=0.0).to(
+            tl.float32
+        )
+
+        q_ss = tl.sum(q1_raw * q1_raw, axis=1) + tl.sum(q2_raw * q2_raw, axis=1)
+        k_ss = tl.sum(k1_raw * k1_raw, axis=1) + tl.sum(k2_raw * k2_raw, axis=1)
+
+        if has_pass:
+            offs_p = tl.arange(0, pass_pow2)
+            p_valid = offs_p < pass_dim
+            mp = n_valid[:, None] & p_valid[None, :]
+            rot_dim = 2 * rot_half
+            qp_raw = tl.load(qkv_ptr + base_qkv + (rot_dim + offs_p[None, :]), mask=mp, other=0.0).to(tl.float32)
+            kp_raw = tl.load(qkv_ptr + base_qkv + (head_dim + rot_dim + offs_p[None, :]), mask=mp, other=0.0).to(
+                tl.float32
+            )
+            q_ss += tl.sum(qp_raw * qp_raw, axis=1)
+            k_ss += tl.sum(kp_raw * kp_raw, axis=1)
+
+        q_rstd = tl.rsqrt(q_ss / head_dim + eps_q)[:, None]
+        k_rstd = tl.rsqrt(k_ss / head_dim + eps_k)[:, None]
+        out_ty = qp_rot_ptr.dtype.element_ty
+
+        q1 = (q1_raw * q_rstd).to(out_ty).to(tl.float32)
+        q2 = (q2_raw * q_rstd).to(out_ty).to(tl.float32)
+        k1 = (k1_raw * k_rstd).to(out_ty).to(tl.float32)
+        k2 = (k2_raw * k_rstd).to(out_ty).to(tl.float32)
+
+        # Store unrotated normalized K for the local register-box gather.
+        base_kn = offs_n[:, None] * stride_kn_n + pid_h * stride_kn_h
+        tl.store(kp_norm_ptr + base_kn + offs_r[None, :], k1.to(out_ty), mask=mr)
+        tl.store(kp_norm_ptr + base_kn + (rot_half + offs_r[None, :]), k2.to(out_ty), mask=mr)
+
+        base_cos = offs_n[:, None] * stride_cos_n
+        cf1 = tl.load(cos_full_ptr + base_cos + offs_r[None, :], mask=mr, other=1.0).to(out_ty).to(tl.float32)
+        cf2 = (
+            tl.load(cos_full_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=1.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+        sf1 = tl.load(sin_full_ptr + base_cos + offs_r[None, :], mask=mr, other=0.0).to(out_ty).to(tl.float32)
+        sf2 = (
+            tl.load(sin_full_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=0.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+
+        base_out = pid_h * stride_out_h + offs_n[:, None] * stride_out_n
+        tl.store(qp_rot_ptr + base_out + offs_r[None, :], (q1 * cf1 - q2 * sf1).to(out_ty), mask=mr)
+        tl.store(qp_rot_ptr + base_out + (rot_half + offs_r[None, :]), (q2 * cf2 + q1 * sf2).to(out_ty), mask=mr)
+        tl.store(kp_rot_ptr + base_out + offs_r[None, :], (k1 * cf1 - k2 * sf1).to(out_ty), mask=mr)
+        tl.store(kp_rot_ptr + base_out + (rot_half + offs_r[None, :]), (k2 * cf2 + k1 * sf2).to(out_ty), mask=mr)
+
+        cr1 = tl.load(cos_qreg_ptr + base_cos + offs_r[None, :], mask=mr, other=1.0).to(out_ty).to(tl.float32)
+        cr2 = (
+            tl.load(cos_qreg_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=1.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+        sr1 = tl.load(sin_qreg_ptr + base_cos + offs_r[None, :], mask=mr, other=0.0).to(out_ty).to(tl.float32)
+        sr2 = (
+            tl.load(sin_qreg_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=0.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+        tl.store(qp_reg_ptr + base_out + offs_r[None, :], (q1 * cr1 - q2 * sr1).to(out_ty), mask=mr)
+        tl.store(qp_reg_ptr + base_out + (rot_half + offs_r[None, :]), (q2 * cr2 + q1 * sr2).to(out_ty), mask=mr)
+
+        if has_pass:
+            rot_dim = 2 * rot_half
+            q_pass = (qp_raw * q_rstd).to(out_ty)
+            k_pass = (kp_raw * k_rstd).to(out_ty)
+            tl.store(kp_norm_ptr + base_kn + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
+            tl.store(qp_rot_ptr + base_out + (rot_dim + offs_p[None, :]), q_pass, mask=mp)
+            tl.store(qp_reg_ptr + base_out + (rot_dim + offs_p[None, :]), q_pass, mask=mp)
+            tl.store(kp_rot_ptr + base_out + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
+
+        # Copy V directly into [B, H, N_p, D] coalesced layout.
+        offs_d = tl.arange(0, head_dim)
+        v_raw = tl.load(qkv_ptr + base_qkv + (2 * head_dim + offs_d[None, :]), mask=n_valid[:, None], other=0.0)
+        tl.store(vp_ptr + base_out + offs_d[None, :], v_raw, mask=n_valid[:, None])
 
 
 @torch.library.custom_op("vllm_omni::minimax_h3_win3d_clamped_gridreg", mutates_args=())
@@ -337,12 +472,16 @@ def win3d_clamped_gridreg_op(
         kr_grid.stride(3),
         kr_grid.stride(4),
         kr_grid.stride(5),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
         t_lat,
         h_lat,
         w_lat,
         gh,
         gw,
-        1.0 / math.sqrt(head_dim),
+        _RCP_LN2 / math.sqrt(head_dim),
         win_w=win_w,
         n_reg=n_reg,
         bh=bh,
@@ -354,6 +493,148 @@ def win3d_clamped_gridreg_op(
         num_stages=num_stages,
     )
     return out
+
+
+def _launch_win3d_clamped_gridreg_into(
+    qp_rot: torch.Tensor,
+    qp_reg: torch.Tensor,
+    kp_rot: torch.Tensor,
+    vp: torch.Tensor,
+    kr_grid: torch.Tensor,
+    vr_grid: torch.Tensor,
+    gy_centers: torch.Tensor,
+    gx_centers: torch.Tensor,
+    out_bnhd: torch.Tensor,
+    *,
+    t_lat: int,
+    h_lat: int,
+    w_lat: int,
+    win_w: int,
+    bilinear: bool,
+) -> None:
+    """Write fused 3D clamped-window attention directly into a ``[B, N_p, H, D]`` slice."""
+    batch_size, num_heads, _, head_dim = qp_rot.shape
+    gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
+    bh, bw, block_k = 8, 8, 64
+    num_stages = 3 if t_lat == 1 else 2
+    grid = (t_lat * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
+    _win3d_clamped_gridreg_fwd_kernel[grid](
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy_centers,
+        gx_centers,
+        out_bnhd,
+        qp_rot.stride(0),
+        qp_rot.stride(1),
+        qp_rot.stride(2),
+        qp_rot.stride(3),
+        kp_rot.stride(0),
+        kp_rot.stride(1),
+        kp_rot.stride(2),
+        kp_rot.stride(3),
+        kr_grid.stride(0),
+        kr_grid.stride(1),
+        kr_grid.stride(2),
+        kr_grid.stride(3),
+        kr_grid.stride(4),
+        kr_grid.stride(5),
+        out_bnhd.stride(0),
+        out_bnhd.stride(2),
+        out_bnhd.stride(1),
+        out_bnhd.stride(3),
+        t_lat,
+        h_lat,
+        w_lat,
+        gh,
+        gw,
+        _RCP_LN2 / math.sqrt(head_dim),
+        win_w=win_w,
+        n_reg=n_reg,
+        bh=bh,
+        bw=bw,
+        block_k=block_k,
+        head_dim=head_dim,
+        bilinear=bilinear,
+        num_warps=4,
+        num_stages=num_stages,
+    )
+
+
+def _try_fused_qkv_patch_prep(
+    qkv: torch.Tensor,
+    cos_full_2d: torch.Tensor,
+    sin_full_2d: torch.Tensor,
+    cos_qreg_2d: torch.Tensor,
+    sin_qreg_2d: torch.Tensor,
+    *,
+    n_p: int,
+    eps_q: float,
+    eps_k: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fused QK unit-RMSNorm + full/qreg RoPE + BHND transpose for patch tokens."""
+    if (
+        not HAS_TRITON
+        or not qkv.is_cuda
+        or qkv.dtype not in (torch.float16, torch.bfloat16)
+        or qkv.shape[0] != 1
+        or qkv.stride(-1) != 1
+    ):
+        return None
+    _, _, num_heads, three_d = qkv.shape
+    head_dim = three_d // 3
+    rot_dim = cos_full_2d.shape[-1]
+    if head_dim not in (64, 128) or rot_dim <= 0 or rot_dim > head_dim or rot_dim % 2 != 0:
+        return None
+
+    rot_half = rot_dim // 2
+    rot_pow2 = 1 << (rot_half - 1).bit_length()
+    pass_dim = head_dim - rot_dim
+    has_pass = pass_dim > 0
+    pass_pow2 = 1 << (pass_dim - 1).bit_length() if has_pass else 1
+
+    qp_rot = torch.empty((1, num_heads, n_p, head_dim), device=qkv.device, dtype=qkv.dtype)
+    qp_reg = torch.empty_like(qp_rot)
+    kp_rot = torch.empty_like(qp_rot)
+    vp = torch.empty_like(qp_rot)
+    kp_norm = torch.empty((1, n_p, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
+
+    block_n = 16
+    grid = (triton.cdiv(n_p, block_n), num_heads)
+    _qkv_patch_qk_norm_rope_kernel[grid](
+        qkv,
+        cos_full_2d,
+        sin_full_2d,
+        cos_qreg_2d,
+        sin_qreg_2d,
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kp_norm,
+        qkv.stride(1),
+        qkv.stride(2),
+        cos_full_2d.stride(0),
+        qp_rot.stride(1),
+        qp_rot.stride(2),
+        kp_norm.stride(1),
+        kp_norm.stride(2),
+        n_p,
+        eps_q,
+        eps_k,
+        block_n=block_n,
+        head_dim=head_dim,
+        rot_half=rot_half,
+        rot_pow2=rot_pow2,
+        pass_dim=pass_dim,
+        pass_pow2=pass_pow2,
+        has_pass=has_pass,
+        num_warps=4,
+    )
+    return qp_rot, qp_reg, kp_rot, vp, kp_norm
 
 
 @win3d_clamped_gridreg_op.register_fake
@@ -581,19 +862,44 @@ def _apply_rope_inline(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
 
 
 class _UntiledTransformerBlock(nn.Module):
-    """Compile-friendly wrapper around one remote H3 ViT3DDecoder block."""
+    """Eager-optimized and compile-friendly wrapper around one remote H3 ViT3DDecoder block."""
 
     def __init__(self, block: nn.Module) -> None:
         super().__init__()
         self.block = block
+        ff = getattr(block, "ff", None)
+        w1 = getattr(ff, "w1", None)
+        w2 = getattr(ff, "w2", None)
+        self._use_silu_and_mul = bool(
+            isinstance(ff, nn.Module)
+            and getattr(ff, "use_gated", False)
+            and isinstance(getattr(ff, "act_fn", None), nn.SiLU)
+            and isinstance(w1, nn.Linear)
+            and isinstance(w2, nn.Linear)
+            and w1.out_features == 2 * w2.in_features
+        )
+        self._silu_and_mul = SiluAndMul() if self._use_silu_and_mul else None
+        attn = getattr(block, "attn", None)
+        norm_q = getattr(attn, "norm_q", None)
+        norm_k = getattr(attn, "norm_k", None)
+        self._unit_qk_norm = bool(
+            isinstance(norm_q, nn.RMSNorm)
+            and isinstance(norm_k, nn.RMSNorm)
+            and norm_q.weight is None
+            and norm_k.weight is None
+        )
 
-    def forward(
+    def _run_attention(
         self,
         hidden: torch.Tensor,
         cos_full: torch.Tensor,
         sin_full: torch.Tensor,
         cos_qreg: torch.Tensor,
         sin_qreg: torch.Tensor,
+        cos_full_2d: torch.Tensor,
+        sin_full_2d: torch.Tensor,
+        cos_qreg_2d: torch.Tensor,
+        sin_qreg_2d: torch.Tensor,
         cos_tile: torch.Tensor,
         sin_tile: torch.Tensor,
         gy_centers: torch.Tensor,
@@ -617,6 +923,85 @@ class _UntiledTransformerBlock(nn.Module):
 
         nx = blk.norm1(hidden.float()).to(hidden.dtype)
         qkv = attn.to_qkv(nx).view(batch_size, n_p + n_reg_total, attn.heads, 3 * attn.dim_head)
+        del nx
+
+        compiling = torch.compiler.is_compiling()
+        fused_prep = None
+        if not compiling and self._unit_qk_norm:
+            fused_prep = _try_fused_qkv_patch_prep(
+                qkv,
+                cos_full_2d,
+                sin_full_2d,
+                cos_qreg_2d,
+                sin_qreg_2d,
+                n_p=n_p,
+                eps_q=float(attn.norm_q.eps),
+                eps_k=float(attn.norm_k.eps),
+            )
+
+        if fused_prep is not None:
+            qp_rot, qp_reg, kp_rot, vp, kp_n = fused_prep
+            # Extract tiny register slice and drop full qkv before attention allocates outputs.
+            reg_qkv = qkv[:, n_p:].contiguous()
+            vp_all_p = qkv[:, :n_p, :, 2 * attn.dim_head :].contiguous()
+            del qkv
+            qr_raw, kr_raw, vr_all = torch.chunk(reg_qkv, 3, dim=-1)
+            qr_n = attn.norm_q(qr_raw.float()).to(qr_raw.dtype)
+            kr_n = attn.norm_k(kr_raw.float()).to(kr_raw.dtype)
+            del reg_qkv, qr_raw, kr_raw
+
+            kr_grid = (
+                kr_n.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
+            )
+            vr_grid = (
+                vr_all.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
+            )
+
+            out_bnhd = torch.empty(
+                (batch_size, n_p + n_reg_total, attn.heads, attn.dim_head),
+                device=qp_rot.device,
+                dtype=qp_rot.dtype,
+            )
+            _launch_win3d_clamped_gridreg_into(
+                qp_rot,
+                qp_reg,
+                kp_rot,
+                vp,
+                kr_grid,
+                vr_grid,
+                gy_centers,
+                gx_centers,
+                out_bnhd[:, :n_p],
+                t_lat=t_lat,
+                h_lat=h_lat,
+                w_lat=w_lat,
+                win_w=win_w,
+                bilinear=bilinear,
+            )
+            del qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid
+
+            n_box = flat_box_idx.shape[0] // n_g
+            kp_box = _apply_rope_inline(
+                kp_n[:, flat_box_idx].view(batch_size * n_g, n_box, attn.heads, attn.dim_head),
+                cos_tile,
+                sin_tile,
+            )
+            del kp_n
+            vp_box = vp_all_p[:, flat_box_idx].view(batch_size * n_g, n_box, attn.heads, attn.dim_head)
+            del vp_all_p
+            qr_g = qr_n.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
+            kr_g = kr_n.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
+            vr_g = vr_all.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
+            out_g = F.scaled_dot_product_attention(
+                qr_g.transpose(1, 2),
+                torch.cat([kp_box, kr_g], dim=1).transpose(1, 2),
+                torch.cat([vp_box, vr_g], dim=1).transpose(1, 2),
+            )
+            del kp_box, vp_box, qr_g, kr_g, vr_g, qr_n, kr_n, vr_all
+            out_bnhd[:, n_p:].copy_(out_g.transpose(1, 2).reshape(batch_size, n_reg_total, attn.heads, attn.dim_head))
+            del out_g
+            return attn.to_out(out_bnhd.reshape(batch_size, n_p + n_reg_total, -1))
+
         q_raw, k_raw, v_all = torch.chunk(qkv, 3, dim=-1)
         q_n = attn.norm_q(q_raw.float()).to(q_raw.dtype) if attn.norm_q is not None else q_raw
         k_n = attn.norm_k(k_raw.float()).to(k_raw.dtype) if attn.norm_k is not None else k_raw
@@ -672,14 +1057,91 @@ class _UntiledTransformerBlock(nn.Module):
         )
 
         out = torch.cat([out_p, out_s], dim=2)
-        a_out = attn.to_out(out.transpose(1, 2).reshape(batch_size, n_p + n_reg_total, -1))
-        if getattr(blk, "use_scale", False) and getattr(blk, "scale1", None) is not None:
+        return attn.to_out(out.transpose(1, 2).reshape(batch_size, n_p + n_reg_total, -1))
+
+    def _run_ffn(self, hidden: torch.Tensor) -> torch.Tensor:
+        blk = self.block
+        nx = blk.norm2(hidden.float()).to(hidden.dtype)
+        if self._silu_and_mul is not None and not torch.compiler.is_compiling():
+            w1_out = blk.ff.w1(nx)
+            del nx
+            if w1_out.is_cuda and w1_out.dtype in (torch.float16, torch.bfloat16):
+                act = self._silu_and_mul(w1_out)
+                del w1_out
+                return blk.ff.w2(act)
+            gate, up = w1_out.chunk(2, dim=-1)
+            return blk.ff.w2(blk.ff.act_fn(gate) * up)
+        return blk.ff(nx)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        cos_full: torch.Tensor,
+        sin_full: torch.Tensor,
+        cos_qreg: torch.Tensor,
+        sin_qreg: torch.Tensor,
+        cos_full_2d: torch.Tensor,
+        sin_full_2d: torch.Tensor,
+        cos_qreg_2d: torch.Tensor,
+        sin_qreg_2d: torch.Tensor,
+        cos_tile: torch.Tensor,
+        sin_tile: torch.Tensor,
+        gy_centers: torch.Tensor,
+        gx_centers: torch.Tensor,
+        flat_box_idx: torch.Tensor,
+        t_lat: int,
+        h_lat: int,
+        w_lat: int,
+        n_p: int,
+        gh: int,
+        gw: int,
+        n_s: int,
+        win_w: int,
+        bilinear: bool,
+    ) -> torch.Tensor:
+        blk = self.block
+        a_out = self._run_attention(
+            hidden,
+            cos_full,
+            sin_full,
+            cos_qreg,
+            sin_qreg,
+            cos_full_2d,
+            sin_full_2d,
+            cos_qreg_2d,
+            sin_qreg_2d,
+            cos_tile,
+            sin_tile,
+            gy_centers,
+            gx_centers,
+            flat_box_idx,
+            t_lat,
+            h_lat,
+            w_lat,
+            n_p,
+            gh,
+            gw,
+            n_s,
+            win_w,
+            bilinear,
+        )
+        use_scale = bool(getattr(blk, "use_scale", False))
+        compiling = torch.compiler.is_compiling()
+        if use_scale and getattr(blk, "scale1", None) is not None:
             a_out = a_out * blk.scale1
-        h_mid = hidden + a_out
-        f_out = blk.ff(blk.norm2(h_mid.float()).to(h_mid.dtype))
-        if getattr(blk, "use_scale", False) and getattr(blk, "scale2", None) is not None:
+        if compiling:
+            hidden = hidden + a_out
+        else:
+            hidden.add_(a_out)
+        del a_out
+
+        f_out = self._run_ffn(hidden)
+        if use_scale and getattr(blk, "scale2", None) is not None:
             f_out = f_out * blk.scale2
-        return h_mid + f_out
+        if compiling:
+            return hidden + f_out
+        hidden.add_(f_out)
+        return hidden
 
 
 def _validate_vit3d_decoder_contract(klvae: nn.Module) -> bool:
@@ -812,6 +1274,7 @@ class _UntiledWindowRunner:
         ]
         flat_box_idx = torch.stack(box_idx_list, dim=0).reshape(-1)
 
+        n_p = t_lat * h_lat * w_lat
         entry = {
             "gh": gh,
             "gw": gw,
@@ -821,6 +1284,10 @@ class _UntiledWindowRunner:
             "sin_full": sin_full,
             "cos_qreg": cos_qreg,
             "sin_qreg": sin_qreg,
+            "cos_full_2d": cos_full.reshape(n_p, -1).contiguous(),
+            "sin_full_2d": sin_full.reshape(n_p, -1).contiguous(),
+            "cos_qreg_2d": cos_qreg.reshape(n_p, -1).contiguous(),
+            "sin_qreg_2d": sin_qreg.reshape(n_p, -1).contiguous(),
             "cos_tile": cos_tile,
             "sin_tile": sin_tile,
             "flat_box_idx": flat_box_idx,
@@ -861,6 +1328,10 @@ class _UntiledWindowRunner:
                 geom["sin_full"],
                 geom["cos_qreg"],
                 geom["sin_qreg"],
+                geom["cos_full_2d"],
+                geom["sin_full_2d"],
+                geom["cos_qreg_2d"],
+                geom["sin_qreg_2d"],
                 geom["cos_tile"],
                 geom["sin_tile"],
                 geom["gy_centers"],
@@ -907,12 +1378,17 @@ class _UntiledWindowRunner:
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
         """Drop-in replacement for ``klvae.tiled_decode(z)`` with conservative fallback."""
+        dec = self.klvae.decoder
+        fp32_without_autocast = (
+            z.is_cuda and not torch.is_autocast_enabled(z.device.type) and dec.x_embedder.weight.dtype == torch.float32
+        )
         if (
             self.klvae.training
             or z.ndim != 5
             or z.shape[0] != 1
             or not z.is_cuda
             or not HAS_TRITON
+            or fp32_without_autocast
             or (z.shape[-2] <= self.config.window_size and z.shape[-1] <= self.config.window_size)
         ):
             return self.reference_tiled_decode(z)
