@@ -143,27 +143,21 @@ if HAS_TRITON:
         hw = h_lat * w_lat
         q_idx = qt * hw + qy * w_lat + qx
 
-        offs_d = tl.arange(0, head_dim)
-        q_base = pid_bh * stride_qh
-        k_base = pid_bh * stride_kh
-        g_base = pid_bh * stride_gh
-        o_base = pid_bh * stride_oh
+        offs_d = tl.max_contiguous(tl.multiple_of(tl.arange(0, head_dim), head_dim), head_dim)
+        stride_qn_a = tl.multiple_of(stride_qn, 64)
+        stride_kn_a = tl.multiple_of(stride_kn, 64)
+        stride_on_a = tl.multiple_of(stride_on, 64)
+        q_base = tl.multiple_of(pid_bh * stride_qh, 64)
+        k_base = tl.multiple_of(pid_bh * stride_kh, 64)
+        g_base = tl.multiple_of(pid_bh * stride_gh, 64)
+        o_base = tl.multiple_of(pid_bh * stride_oh, 64)
 
         # Load q_reg first and consume it before loading q_rot to halve live Q register pressure.
         q_reg = tl.load(
-            q_reg_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
+            q_reg_ptr + q_base + q_idx[:, None] * stride_qn_a + offs_d[None, :] * stride_qd,
             mask=q_valid[:, None],
             other=0.0,
         )
-
-        # Clamped exact-cardinality [y0_q, y0_q + win_w) x [x0_q, x0_q + win_w) box per query.
-        half_lo = (win_w - 1) // 2
-        max_y0 = tl.maximum(0, h_lat - win_w)
-        max_x0 = tl.maximum(0, w_lat - win_w)
-        y0_q = tl.minimum(tl.maximum(qy - half_lo, 0), max_y0)
-        x0_q = tl.minimum(tl.maximum(qx - half_lo, 0), max_x0)
-        y1_q = tl.minimum(y0_q + win_w, h_lat)
-        x1_q = tl.minimum(x0_q + win_w, w_lat)
 
         # Tile-center lookup into the coarse [gh, gw, n_reg, head_dim] grid-register table.
         cy_tile = (ty * bh + 0.5 * (bh - 1)).to(tl.float32)
@@ -230,11 +224,20 @@ if HAS_TRITON:
         l_i = tl.sum(p_r, axis=1)
         acc = tl.dot(p_r.to(vr.dtype), vr).to(tl.float32)
 
+        # Load q_rot and pre-scale once by sm_scale_log2 so the inner loop skips per-step scaling.
         q_rot = tl.load(
-            q_rot_ptr + q_base + q_idx[:, None] * stride_qn + offs_d[None, :] * stride_qd,
+            q_rot_ptr + q_base + q_idx[:, None] * stride_qn_a + offs_d[None, :] * stride_qd,
             mask=q_valid[:, None],
             other=0.0,
         )
+        q_rot = (q_rot.to(tl.float32) * sm_scale_log2).to(q_rot.dtype)
+
+        # Clamped exact-cardinality [y0_q, y0_q + win_w) x [x0_q, x0_q + win_w) box per query.
+        half_lo: tl.constexpr = (win_w - 1) // 2
+        max_y0 = tl.maximum(0, h_lat - win_w)
+        max_x0 = tl.maximum(0, w_lat - win_w)
+        y0_q = tl.minimum(tl.maximum(qy - half_lo, 0), max_y0)
+        x0_q = tl.minimum(tl.maximum(qx - half_lo, 0), max_x0)
 
         # Union spatial bounding box of patch keys required by this bh x bw query tile.
         ky0 = tl.minimum(tl.maximum(ty * bh - half_lo, 0), max_y0)
@@ -244,49 +247,53 @@ if HAS_TRITON:
         kw = kx1 - kx0
         kh = ky1 - ky0
         spatial_k = kh * kw
-        total_k = t_lat * spatial_k
 
         offs_k = tl.arange(0, block_k)
-        for k_start in range(0, total_k, block_k):
-            k_lin = k_start + offs_k
-            k_in = k_lin < total_k
-            kt = k_lin // spatial_k
-            k_rem = k_lin % spatial_k
-            ky = ky0 + (k_rem // kw)
-            kx = kx0 + (k_rem % kw)
-            k_idx = kt * hw + ky * w_lat + kx
+        k_head_ptr = k_rot_ptr + k_base
+        v_head_ptr = v_p_ptr + k_base
+        hw_stride = hw * stride_kn_a
 
-            k_blk = tl.load(
-                k_rot_ptr + k_base + k_idx[:, None] * stride_kn + offs_d[None, :] * stride_kd,
-                mask=k_in[:, None],
-                other=0.0,
-            )
-            v_blk = tl.load(
-                v_p_ptr + k_base + k_idx[:, None] * stride_kn + offs_d[None, :] * stride_kd,
-                mask=k_in[:, None],
-                other=0.0,
-            )
+        # Outer loop over spatial blocks (integer division hoisted outside temporal loop);
+        # inner loop steps across frames with a single add and accumulates into acc in-place.
+        for sp_start in range(0, spatial_k, block_k):
+            sp_lin = sp_start + offs_k
+            sp_in = sp_lin < spatial_k
+            ky = ky0 + (sp_lin // kw)
+            kx = kx0 + (sp_lin % kw)
+            row_off = (ky * w_lat + kx) * stride_kn_a
 
-            qk = tl.dot(q_rot, tl.trans(k_blk)).to(tl.float32) * sm_scale_log2
-            allowed = (
-                k_in[None, :]
-                & (ky[None, :] >= y0_q[:, None])
-                & (ky[None, :] < y1_q[:, None])
-                & (kx[None, :] >= x0_q[:, None])
-                & (kx[None, :] < x1_q[:, None])
-            )
-            qk = tl.where(allowed, qk, -float("inf"))
+            for _kt in range(0, t_lat):
+                k_row_off = row_off[:, None] + offs_d[None, :] * stride_kd
+                k_blk = tl.load(
+                    k_head_ptr + k_row_off,
+                    mask=sp_in[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                qk = tl.dot(q_rot, tl.trans(k_blk))
+                dy = (ky[None, :] - y0_q[:, None]).to(tl.uint32)
+                dx = (kx[None, :] - x0_q[:, None]).to(tl.uint32)
+                allowed = sp_in[None, :] & (dy < win_w) & (dx < win_w)
+                qk = tl.where(allowed, qk, -float("inf"))
 
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            alpha = tl.math.exp2(m_i - m_ij)
-            p = tl.math.exp2(qk - m_ij[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v_blk.dtype), v_blk)
-            m_i = m_ij
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                alpha = tl.math.exp2(m_i - m_ij)
+                p = tl.math.exp2(qk - m_ij[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc *= alpha[:, None]
+                v_blk = tl.load(
+                    v_head_ptr + k_row_off,
+                    mask=sp_in[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                acc = tl.dot(p.to(v_blk.dtype), v_blk, acc)
+                m_i = m_ij
+                row_off += hw_stride
 
         out_val = (acc / l_i[:, None]).to(out_ptr.dtype.element_ty)
         tl.store(
-            out_ptr + o_base + q_idx[:, None] * stride_on + offs_d[None, :] * stride_od,
+            out_ptr + o_base + q_idx[:, None] * stride_on_a + offs_d[None, :] * stride_od,
             out_val,
             mask=q_valid[:, None],
         )
