@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CUDA Triton kernel parity and torch.compile tests for MiniMax-H3 untiled window VAE."""
+"""CUDA Triton kernel parity and torch.compile tests for MiniMax-H3 window-register VAE."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.untiled_window import (
-    build_grid_anchors,
-    win3d_clamped_gridreg_op,
-    win3d_clamped_gridreg_reference,
-)
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
     resolve_win3d_attention_backend,
     win3d_clamped_gridreg_attn_into,
+)
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register import (
+    build_grid_anchors,
+    win3d_clamped_gridreg_op,
+    win3d_clamped_gridreg_reference,
 )
 from vllm_omni.platforms import current_omni_platform
 

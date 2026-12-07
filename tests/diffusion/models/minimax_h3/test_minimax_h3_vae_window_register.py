@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CPU unit tests for MiniMax-H3 opt-in untiled window-register VAE decoder."""
+"""CPU unit tests for MiniMax-H3 opt-in window-register VAE decoder."""
 
 from __future__ import annotations
 
@@ -12,17 +12,6 @@ import torch
 import torch.nn as nn
 
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import win3d_attention
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.untiled_window import (
-    UntiledWindowConfig,
-    _UntiledWindowRunner,
-    _validate_vit3d_decoder_contract,
-    build_grid_anchors,
-    compute_split_halo_slices,
-    install_h3_vae_untiled_window,
-    merge_split_halo_strips,
-    win3d_clamped_gridreg_op,
-    win3d_clamped_gridreg_reference,
-)
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
     PYTORCH_FALLBACK_BACKEND,
     Win3DAttentionBackend,
@@ -31,7 +20,18 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
     resolve_win3d_attention_backend,
     win3d_clamped_gridreg_attn_into,
 )
-from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_untiled_window_config
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register import (
+    WindowRegisterConfig,
+    _validate_vit3d_decoder_contract,
+    _WindowRegisterRunner,
+    build_grid_anchors,
+    compute_split_halo_slices,
+    install_h3_vae_window_register,
+    merge_split_halo_strips,
+    win3d_clamped_gridreg_op,
+    win3d_clamped_gridreg_reference,
+)
+from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_window_register_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -115,35 +115,35 @@ def test_build_grid_anchors_coverage_and_bounds():
 
 
 def test_config_validation_and_resolution(monkeypatch):
-    monkeypatch.delenv("VLLM_OMNI_H3_VAE_UNTILED_WINDOW", raising=False)
-    monkeypatch.delenv("VLLM_OMNI_H3_VAE_UNTILED_GRID_STRIDE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", raising=False)
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: None,
     )
-    assert _resolve_untiled_window_config() is None
+    assert _resolve_window_register_config() is None
 
-    monkeypatch.setenv("VLLM_OMNI_H3_VAE_UNTILED_WINDOW", "1")
-    monkeypatch.setenv("VLLM_OMNI_H3_VAE_UNTILED_GRID_STRIDE", "8")
-    cfg = _resolve_untiled_window_config()
-    assert cfg == UntiledWindowConfig(grid_stride=8)
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", "1")
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", "8")
+    cfg = _resolve_window_register_config()
+    assert cfg == WindowRegisterConfig(grid_stride=8)
 
     # additional_config takes precedence and rejects non-bool values.
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
-        lambda: SimpleNamespace(additional_config={"video_vae_untiled_window": False}),
+        lambda: SimpleNamespace(additional_config={"video_vae_window_register": False}),
     )
-    assert _resolve_untiled_window_config() is None
+    assert _resolve_window_register_config() is None
 
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
-        lambda: SimpleNamespace(additional_config={"video_vae_untiled_window": "yes"}),
+        lambda: SimpleNamespace(additional_config={"video_vae_window_register": "yes"}),
     )
     with pytest.raises(ValueError, match="must be a boolean"):
-        _resolve_untiled_window_config()
+        _resolve_window_register_config()
 
     with pytest.raises(ValueError, match="even integer"):
-        UntiledWindowConfig(halo_lat=3)
+        WindowRegisterConfig(halo_lat=3)
 
 
 def test_contract_validation_and_cpu_installer_rejection():
@@ -153,13 +153,13 @@ def test_contract_validation_and_cpu_installer_rejection():
     assert not _validate_vit3d_decoder_contract(_DummyKLVAE(t_causal=True))
     assert not _validate_vit3d_decoder_contract(_DummyKLVAE(dim_head=32))
     # CPU target must decline installation cleanly.
-    assert install_h3_vae_untiled_window(valid, device=torch.device("cpu")) is False
-    assert not getattr(valid, "_omni_h3_vae_untiled_window_installed", False)
+    assert install_h3_vae_window_register(valid, device=torch.device("cpu")) is False
+    assert not getattr(valid, "_omni_h3_vae_window_register_installed", False)
 
 
 def test_runner_falls_back_on_small_or_cpu_latents():
     klvae = _DummyKLVAE().eval()
-    runner = _UntiledWindowRunner(klvae, klvae.tiled_decode, UntiledWindowConfig(), compile_blocks=False)
+    runner = _WindowRegisterRunner(klvae, klvae.tiled_decode, WindowRegisterConfig(), compile_blocks=False)
     z_small = torch.randn(1, 4, 2, 16, 16)
     out = runner.decode(z_small)
     assert klvae.reference_calls == 1

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in untiled shift-equivariant window-register decoder for MiniMax-H3 Video VAE.
+"""Opt-in shift-equivariant window-register decoder for MiniMax-H3 Video VAE.
 
 MiniMax-H3's 36-layer 2.42B ViT3DDecoder is trained on 256x256 (16x16 latent) tiles
 with length-normalized [-1, 1] 3D RoPE and 5 suffix tokens (4 register + 1 zero cls)
@@ -8,7 +8,7 @@ anchored at coordinate (0, 0, 0). High-resolution decoding therefore falls back 
 overlapping 256px tiling (64px overlap), repeating ~1.88x-1.99x FFN and QKV compute
 across 15-60 tiles per clip.
 
-This module provides an opt-in untiled decoding path that eliminates
+This module provides an opt-in window-register decoding path that eliminates
 overlapping tile compute while preserving near-lossless visual fidelity:
   1. Stride-matched FP32 spatial RoPE (step = 2/16) preserves local relative phase.
   2. Exact-cardinality clamped WxW sliding window attention gives every interior and
@@ -19,10 +19,10 @@ overlapping tile compute while preserving near-lossless visual fidelity:
   4. Multi-GPU parallel_tiling splits along the horizontal axis with a narrow halo
      instead of tiling every 256px window, requiring zero inter-layer communication.
 
-Because untiled window-register decoding is near-lossless (~37-41 dB PSNR vs tiled)
+Because window-register decoding is near-lossless (~37-41 dB PSNR vs tiled)
 rather than bitwise-identical to overlapping 256px tiling, it is strictly opt-in via
-``additional_config.video_vae_untiled_window=True`` or
-``VLLM_OMNI_H3_VAE_UNTILED_WINDOW=1``.
+``additional_config.video_vae_window_register=True`` or
+``VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1``.
 """
 
 from __future__ import annotations
@@ -58,8 +58,8 @@ _SUPPORTED_MAX_REGISTERS = 16
 
 
 @dataclass(frozen=True)
-class UntiledWindowConfig:
-    """Configuration for opt-in untiled shift-equivariant MiniMax-H3 video VAE decode."""
+class WindowRegisterConfig:
+    """Configuration for opt-in shift-equivariant window-register MiniMax-H3 video VAE decode."""
 
     window_size: int = 16
     grid_stride: int = 16
@@ -744,7 +744,7 @@ def _apply_rope_inline(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
     return x * cos_t + torch.cat((-x2, x1), dim=-1) * sin_t
 
 
-class _UntiledTransformerBlock(nn.Module):
+class _WindowRegisterTransformerBlock(nn.Module):
     """Eager-optimized and compile-friendly wrapper around one remote H3 ViT3DDecoder block."""
 
     def __init__(self, block: nn.Module) -> None:
@@ -1188,14 +1188,14 @@ def _linear_with_weight_dtype(linear: nn.Linear, tensor: torch.Tensor) -> torch.
     return out.to(tensor.dtype) if out.dtype != tensor.dtype else out
 
 
-class _UntiledWindowRunner:
-    """State holder and cached geometry table for untiled MiniMax-H3 video VAE decode."""
+class _WindowRegisterRunner:
+    """State holder and cached geometry table for window-register MiniMax-H3 video VAE decode."""
 
     def __init__(
         self,
         klvae: nn.Module,
         reference_tiled_decode: Any,
-        config: UntiledWindowConfig,
+        config: WindowRegisterConfig,
         *,
         compile_blocks: bool,
     ) -> None:
@@ -1204,7 +1204,7 @@ class _UntiledWindowRunner:
         self.config = config
         self._blocks: list[nn.Module] = []
         for blk in klvae.decoder.transformer_blocks:
-            wrapped: nn.Module = _UntiledTransformerBlock(blk)
+            wrapped: nn.Module = _WindowRegisterTransformerBlock(blk)
             if compile_blocks and hasattr(torch, "compile"):
                 wrapped = torch.compile(wrapped, dynamic=True)
             self._blocks.append(wrapped)
@@ -1426,28 +1426,28 @@ class _UntiledWindowRunner:
         return merge_split_halo_strips(gathered, slices, int(self.klvae.vae_ratio), self.klvae.blend)
 
 
-def install_h3_vae_untiled_window(
+def install_h3_vae_window_register(
     klvae: nn.Module,
     *,
     device: torch.device,
-    config: UntiledWindowConfig | None = None,
+    config: WindowRegisterConfig | None = None,
     allow_compile: bool = False,
 ) -> bool:
-    """Install the opt-in untiled shift-equivariant window-register decoder on ``klvae``."""
-    if getattr(klvae, "_omni_h3_vae_untiled_window_installed", False):
+    """Install the opt-in shift-equivariant window-register decoder on ``klvae``."""
+    if getattr(klvae, "_omni_h3_vae_window_register_installed", False):
         return True
     if not has_accelerated_win3d_attention_backend(device):
         return False
     if not _validate_vit3d_decoder_contract(klvae):
         logger.warning(
-            "Skipping MiniMax-H3 untiled window VAE decoder: checkpoint %s does not match ViT3DDecoder contract",
+            "Skipping MiniMax-H3 window-register VAE decoder: checkpoint %s does not match ViT3DDecoder contract",
             type(klvae).__name__,
         )
         return False
 
-    cfg = config or UntiledWindowConfig()
+    cfg = config or WindowRegisterConfig()
     reference_tiled_decode = klvae.tiled_decode
-    runner = _UntiledWindowRunner(
+    runner = _WindowRegisterRunner(
         klvae,
         reference_tiled_decode,
         cfg,
@@ -1458,12 +1458,12 @@ def install_h3_vae_untiled_window(
         return runner.decode(z)
 
     klvae._omni_reference_tiled_decode = reference_tiled_decode
-    klvae._omni_untiled_window_runner = runner
+    klvae._omni_window_register_runner = runner
     klvae.tiled_decode = MethodType(_patched_tiled_decode, klvae)
-    klvae._omni_h3_vae_untiled_window_installed = True
+    klvae._omni_h3_vae_window_register_installed = True
     backend = resolve_win3d_attention_backend(device)
     logger.info(
-        "Installed MiniMax-H3 opt-in untiled window-register VAE decoder: "
+        "Installed MiniMax-H3 opt-in window-register VAE decoder: "
         "window_size=%d grid_stride=%d bilinear=%s halo_lat=%d compile=%s device=%s attn_backend=%s",
         cfg.window_size,
         cfg.grid_stride,
@@ -1477,10 +1477,10 @@ def install_h3_vae_untiled_window(
 
 
 __all__ = [
-    "UntiledWindowConfig",
+    "WindowRegisterConfig",
     "build_grid_anchors",
     "compute_split_halo_slices",
-    "install_h3_vae_untiled_window",
+    "install_h3_vae_window_register",
     "merge_split_halo_strips",
     "win3d_clamped_gridreg_op",
     "win3d_clamped_gridreg_reference",

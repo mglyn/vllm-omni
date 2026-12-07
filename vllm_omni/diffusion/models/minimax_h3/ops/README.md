@@ -63,13 +63,13 @@ Bitwise equality is the current numerical contract for the default path. If a
 platform cannot meet it, please discuss the proposed quality contract and
 validation criteria before changing the default path.
 
-## Opt-in untiled window-register video decoder
+## Opt-in window-register video decoder
 
-`ops/vae/untiled_window.py` provides an opt-in untiled decoding
+`ops/vae/window_register.py` provides an opt-in window-register decoding
 path for the native non-causal `ViT3DDecoder` (enabled via
-`additional_config.video_vae_untiled_window=True` or
-`VLLM_OMNI_H3_VAE_UNTILED_WINDOW=1`). It replaces overlapping 256px tiling
-with a single untiled pass combining stride-matched FP32 spatial RoPE,
+`additional_config.video_vae_window_register=True` or
+`VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1`). It replaces overlapping 256px tiling
+with a single overlap-free pass combining stride-matched FP32 spatial RoPE,
 clamped 16x16 local spatial windows, and axis-selective spatially-anchored
 bilinear grid registers.
 
@@ -82,9 +82,9 @@ behind a flat priority-ordered registry (`WIN3D_ATTENTION_BACKENDS`) mirroring
   always-available, memory-safe pure-PyTorch fallback (`PYTORCH_FALLBACK_BACKEND`).
 - Adding a new accelerator backend (e.g., tuned SM89/SM90/SM100/SM120 Triton/CUTLASS,
   ROCm/HIP, or Ascend NPU) only requires adding one `Win3DAttentionBackend` entry to
-  `WIN3D_ATTENTION_BACKENDS` without modifying `untiled_window.py`.
+  `WIN3D_ATTENTION_BACKENDS` without modifying `window_register.py`.
 
-Because untiled window-register decoding changes the receptive field from
-overlapping 256px tiles to a continuous untiled pass, it follows a near-lossless
+Because window-register decoding changes the receptive field from
+overlapping 256px tiles to a single overlap-free pass, it follows a near-lossless
 quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM against tiled reference on
 real 720p/1080p clips) and remains strictly opt-in.

@@ -3,7 +3,7 @@
 """Hardware-pluggable 3D clamped-window + grid-register attention backends for MiniMax-H3 VAE.
 
 This module isolates the 3D sliding-window attention operator used by
-``untiled_window.py`` behind a flat backend registry (mirroring ``dispatch.py``)
+``window_register.py`` behind a flat backend registry (mirroring ``dispatch.py``)
 so new hardware targets (e.g. SM89/SM90/SM100/SM120 tuned Triton/CUTLASS,
 ROCm/HIP, or Ascend NPU kernels) can be plugged in without modifying the
 decoder execution path.
@@ -934,7 +934,7 @@ PYTORCH_FALLBACK_BACKEND = Win3DAttentionBackend(
 
 # Flat priority-ordered backend registry: plug in a new hardware backend (e.g. SM90/SM100/SM120
 # Triton/CUTLASS, ROCm, or Ascend NPU) by inserting one Win3DAttentionBackend entry above
-# triton_generic / PYTORCH_FALLBACK_BACKEND — no changes to untiled_window.py required.
+# triton_generic / PYTORCH_FALLBACK_BACKEND — no changes to window_register.py required.
 WIN3D_ATTENTION_BACKENDS: tuple[Win3DAttentionBackend, ...] = (
     make_triton_win3d_backend("cuda_sm80_triton", _supports_cuda_sm80, _SM80_TRITON_CONFIG),
     make_triton_win3d_backend("triton_generic", _supports_triton_gpu, _GENERIC_TRITON_CONFIG),
