@@ -22,6 +22,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     DistributedVaeMixin,
 )
@@ -34,7 +35,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
 from vllm_omni.platforms import current_omni_platform
 
 from .chunked_decode import decode_h3_chunks
-from .ops import install_h3_vae_optimizations
+from .ops import UntiledWindowConfig, install_h3_vae_optimizations, install_h3_vae_untiled_window
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
@@ -48,6 +49,9 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
+# Opt-in untiled shift-equivariant window-register video decoder acceleration.
+_VAE_UNTILED_WINDOW_ENV = "VLLM_OMNI_H3_VAE_UNTILED_WINDOW"
+_VAE_UNTILED_GRID_STRIDE_ENV = "VLLM_OMNI_H3_VAE_UNTILED_GRID_STRIDE"
 
 
 logger = init_logger(__name__)
@@ -84,6 +88,37 @@ def _minimax_h3_keyframe_encode_context(
 def _legacy_encode_prep_enabled() -> bool:
     value = os.environ.get(_VAE_ENCODE_LEGACY_PREP_ENV, "0")
     return value.strip().lower() not in ("", "0", "false", "off")
+
+
+def _resolve_untiled_window_config() -> UntiledWindowConfig | None:
+    """Resolve opt-in untiled window-register decoder settings from config or env."""
+    diff_cfg = get_current_diffusion_config_or_none()
+    additional = diff_cfg.additional_config if diff_cfg is not None else None
+    additional = additional or {}
+
+    if "video_vae_untiled_window" in additional:
+        enabled = additional["video_vae_untiled_window"]
+        if not isinstance(enabled, bool):
+            raise ValueError("MiniMax H3 additional_config.video_vae_untiled_window must be a boolean")
+    else:
+        raw_env = os.environ.get(_VAE_UNTILED_WINDOW_ENV, "0").strip().lower()
+        enabled = raw_env in ("1", "true", "yes", "on")
+
+    if not enabled:
+        return None
+
+    if "video_vae_untiled_window_grid_stride" in additional:
+        grid_stride = additional["video_vae_untiled_window_grid_stride"]
+        if isinstance(grid_stride, bool) or not isinstance(grid_stride, int):
+            raise ValueError("MiniMax H3 additional_config.video_vae_untiled_window_grid_stride must be an int")
+    else:
+        raw_stride = os.environ.get(_VAE_UNTILED_GRID_STRIDE_ENV, "16").strip()
+        try:
+            grid_stride = int(raw_stride)
+        except ValueError as exc:
+            raise ValueError(f"{_VAE_UNTILED_GRID_STRIDE_ENV} must be an integer, got {raw_stride!r}") from exc
+
+    return UntiledWindowConfig(grid_stride=grid_stride)
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -442,6 +477,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
+        untiled_window_cfg = None if self.encode_only else _resolve_untiled_window_config()
+        if untiled_window_cfg is not None and decoder is not None and decoder_path is None and decoder_quant is None:
+            install_h3_vae_untiled_window(
+                self.remote.model,
+                device=device,
+                config=untiled_window_cfg,
+                allow_compile=allow_decoder_compile,
+            )
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and

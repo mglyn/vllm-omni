@@ -59,6 +59,19 @@ operator-set entry with conservative fallback behavior. Please include:
 - warmed latency measurements for both complete decode and individual operations;
 - tests proving that unsupported targets and contracts still use the reference path.
 
-Bitwise equality is the current numerical contract. If a platform cannot meet
-it, please discuss the proposed quality contract and validation criteria before
-changing the default path.
+Bitwise equality is the current numerical contract for the default path. If a
+platform cannot meet it, please discuss the proposed quality contract and
+validation criteria before changing the default path.
+
+## Opt-in untiled window-register video decoder
+
+`ops/vae/untiled_window.py` provides an opt-in, zero-training untiled decoding
+path for the native non-causal `ViT3DDecoder` (enabled via
+`additional_config.video_vae_untiled_window=True` or
+`VLLM_OMNI_H3_VAE_UNTILED_WINDOW=1`). It replaces overlapping 256px tiling
+with a single untiled pass combining stride-matched FP32 spatial RoPE,
+clamped 16x16 local spatial windows, and axis-selective spatially-anchored
+bilinear grid registers in a fused Triton custom op. Because this changes the
+receptive field from overlapping 256px tiles to a continuous untiled pass, it
+follows a near-lossless quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM
+against tiled reference on real 720p/1080p clips) and remains strictly opt-in.

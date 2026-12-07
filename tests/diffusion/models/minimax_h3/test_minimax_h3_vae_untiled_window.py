@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""CPU unit tests for MiniMax-H3 opt-in untiled window-register VAE decoder."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.untiled_window import (
+    UntiledWindowConfig,
+    _UntiledWindowRunner,
+    _validate_vit3d_decoder_contract,
+    build_grid_anchors,
+    compute_split_halo_slices,
+    install_h3_vae_untiled_window,
+    merge_split_halo_strips,
+    win3d_clamped_gridreg_op,
+    win3d_clamped_gridreg_reference,
+)
+from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_untiled_window_config
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+class _DummyAttention(nn.Module):
+    def __init__(self, heads: int = 2, dim_head: int = 64) -> None:
+        super().__init__()
+        self.heads = heads
+        self.dim_head = dim_head
+        dim = heads * dim_head
+        self.to_qkv = nn.Linear(dim, 3 * dim)
+        self.to_out = nn.Linear(dim, dim)
+        self.norm_q = nn.RMSNorm(dim_head, elementwise_affine=False)
+        self.norm_k = nn.RMSNorm(dim_head, elementwise_affine=False)
+
+
+class _DummyBlock(nn.Module):
+    def __init__(self, heads: int = 2, dim_head: int = 64) -> None:
+        super().__init__()
+        dim = heads * dim_head
+        self.norm1 = nn.RMSNorm(dim)
+        self.attn = _DummyAttention(heads=heads, dim_head=dim_head)
+        self.use_scale = True
+        self.scale1 = nn.Parameter(torch.ones(dim))
+        self.norm2 = nn.RMSNorm(dim)
+        self.ff = nn.Sequential(nn.Linear(dim, dim))
+        self.scale2 = nn.Parameter(torch.ones(dim))
+
+
+class _DummyViT3DDecoder(nn.Module):
+    def __init__(self, *, t_causal: bool = False, dim_head: int = 64, num_reg: int = 4) -> None:
+        super().__init__()
+        heads = 2
+        dim = heads * dim_head
+        self.config = SimpleNamespace(patch_size=16, patch_size_t=4)
+        self.t_causal = t_causal
+        self.spatial_parallel = False
+        self.num_register_tokens = num_reg
+        self.register_tokens = nn.Parameter(torch.zeros(1, num_reg, dim))
+        self.x_embedder = nn.Linear(4, dim)
+        self.transformer_blocks = nn.ModuleList([_DummyBlock(heads=heads, dim_head=dim_head)])
+        self.norm_out = nn.LayerNorm(dim)
+        self.proj_out = nn.Linear(dim, 3 * 4 * 16 * 16)
+
+    def pos_embed(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len, _ = ids.shape
+        cos = torch.ones(batch_size, seq_len, 1, 48, device=ids.device, dtype=torch.float32)
+        sin = torch.zeros(batch_size, seq_len, 1, 48, device=ids.device, dtype=torch.float32)
+        return cos, sin
+
+
+class _DummyKLVAE(nn.Module):
+    def __init__(self, *, use_vit_decoder: bool = True, t_causal: bool = False, dim_head: int = 64) -> None:
+        super().__init__()
+        self.use_vit_decoder = use_vit_decoder
+        self.vae_ratio = 16
+        self.parallel_tiling = False
+        self.post_quant_conv = nn.Conv3d(4, 4, 1)
+        self.decoder = _DummyViT3DDecoder(t_causal=t_causal, dim_head=dim_head)
+        self.reference_calls = 0
+
+    def tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
+        self.reference_calls += 1
+        return torch.zeros(1, 3, z.shape[2] * 4, z.shape[3] * 16, z.shape[4] * 16, dtype=z.dtype)
+
+
+def test_build_grid_anchors_coverage_and_bounds():
+    ys, xs, gy, gx = build_grid_anchors(45, 80, grid_stride=16, tile_lat=16)
+    assert ys[0] == 0 and ys[-1] == 45 - 16
+    assert xs[0] == 0 and xs[-1] == 80 - 16
+    assert len(ys) == 3 and len(xs) == 5
+    assert gy.shape == (3,) and gx.shape == (5,)
+    assert float(gy[0]) == pytest.approx(7.5)
+    assert float(gx[-1]) == pytest.approx(71.5)
+
+    # Small shapes fit into a single anchor box starting at 0.
+    ys_s, xs_s, gy_s, gx_s = build_grid_anchors(12, 16, grid_stride=16, tile_lat=16)
+    assert ys_s == [0] and xs_s == [0]
+    assert float(gy_s[0]) == pytest.approx(5.5)
+    assert float(gx_s[0]) == pytest.approx(7.5)
+
+
+def test_config_validation_and_resolution(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_H3_VAE_UNTILED_WINDOW", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_VAE_UNTILED_GRID_STRIDE", raising=False)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: None,
+    )
+    assert _resolve_untiled_window_config() is None
+
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_UNTILED_WINDOW", "1")
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_UNTILED_GRID_STRIDE", "8")
+    cfg = _resolve_untiled_window_config()
+    assert cfg == UntiledWindowConfig(grid_stride=8)
+
+    # additional_config takes precedence and rejects non-bool values.
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: SimpleNamespace(additional_config={"video_vae_untiled_window": False}),
+    )
+    assert _resolve_untiled_window_config() is None
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: SimpleNamespace(additional_config={"video_vae_untiled_window": "yes"}),
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _resolve_untiled_window_config()
+
+    with pytest.raises(ValueError, match="even integer"):
+        UntiledWindowConfig(halo_lat=3)
+
+
+def test_contract_validation_and_cpu_installer_rejection():
+    valid = _DummyKLVAE()
+    assert _validate_vit3d_decoder_contract(valid)
+    assert not _validate_vit3d_decoder_contract(_DummyKLVAE(use_vit_decoder=False))
+    assert not _validate_vit3d_decoder_contract(_DummyKLVAE(t_causal=True))
+    assert not _validate_vit3d_decoder_contract(_DummyKLVAE(dim_head=32))
+    # CPU target must decline installation cleanly.
+    assert install_h3_vae_untiled_window(valid, device=torch.device("cpu")) is False
+    assert not getattr(valid, "_omni_h3_vae_untiled_window_installed", False)
+
+
+def test_runner_falls_back_on_small_or_cpu_latents():
+    klvae = _DummyKLVAE().eval()
+    runner = _UntiledWindowRunner(klvae, klvae.tiled_decode, UntiledWindowConfig(), compile_blocks=False)
+    z_small = torch.randn(1, 4, 2, 16, 16)
+    out = runner.decode(z_small)
+    assert klvae.reference_calls == 1
+    assert out.shape == (1, 3, 8, 256, 256)
+
+
+def test_cpu_custom_op_matches_reference():
+    torch.manual_seed(0)
+    t_lat, h_lat, w_lat, heads, dim = 2, 10, 12, 2, 64
+    n_p = t_lat * h_lat * w_lat
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
+    gh, gw = len(gy), len(gx)
+    qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
+    vr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
+
+    out_op = win3d_clamped_gridreg_op(
+        qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True
+    )
+    out_ref = win3d_clamped_gridreg_reference(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=True,
+    )
+    assert torch.allclose(out_op, out_ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize(("w_lat", "world_size", "halo_lat"), [(80, 2, 8), (120, 2, 8), (81, 2, 8), (120, 4, 8)])
+def test_split_halo_slices_and_merge_exact_width(w_lat: int, world_size: int, halo_lat: int):
+    ratio = 16
+    slices, strip_w, _ = compute_split_halo_slices(w_lat, world_size, halo_lat)
+    assert len(slices) == world_size
+    assert slices[0][0] == 0
+    assert slices[-1][1] == w_lat
+    for start, end in slices:
+        assert end - start == strip_w
+
+    # Linear ramp across full pixel width should reconstruct identically after feather blending.
+    full = torch.linspace(0.0, 1.0, w_lat * ratio).view(1, 1, 1, 1, w_lat * ratio)
+    strips = [full[..., s * ratio : e * ratio].clone() for s, e in slices]
+
+    def _linear_blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Tensor:
+        w = torch.arange(extent, dtype=a.dtype) / extent
+        return a * (1.0 - w) + b * w
+
+    merged = merge_split_halo_strips(strips, slices, ratio, _linear_blend)
+    assert merged.shape == full.shape
+    assert torch.allclose(merged, full, atol=1e-5)

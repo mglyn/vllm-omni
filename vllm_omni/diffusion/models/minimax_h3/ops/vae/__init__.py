@@ -20,6 +20,7 @@ from vllm_omni.platforms.npu import is_a5
 
 from .dispatch import resolve_h3_vae_operators
 from .qk_norm_rope import try_rms_norm_npu, try_rotary_npu
+from .untiled_window import UntiledWindowConfig, install_h3_vae_untiled_window
 
 logger = init_logger(__name__)
 
@@ -334,4 +335,8 @@ def _install_npu_operators(decoder: nn.Module) -> bool:
     return True
 
 
-__all__ = ["install_h3_vae_optimizations"]
+__all__ = [
+    "UntiledWindowConfig",
+    "install_h3_vae_optimizations",
+    "install_h3_vae_untiled_window",
+]
