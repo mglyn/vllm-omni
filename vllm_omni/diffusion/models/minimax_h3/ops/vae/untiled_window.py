@@ -42,6 +42,8 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.platforms import current_omni_platform
 
+from .scaled_residual import try_scaled_residual_exact
+
 logger = init_logger(__name__)
 
 _DEFAULT_TILE_LATENT = 16
@@ -108,28 +110,36 @@ if HAS_TRITON:
         sm_scale_log2,
         win_w: tl.constexpr,
         n_reg: tl.constexpr,
+        bt: tl.constexpr,
         bh: tl.constexpr,
         bw: tl.constexpr,
         block_k: tl.constexpr,
         head_dim: tl.constexpr,
         bilinear: tl.constexpr,
     ):
-        """Fused 3D clamped-window + bilinear grid-register online-softmax attention."""
+        """Fused 3D clamped-window + bilinear grid-register online-softmax attention.
+
+        When ``bt > 1`` (3D video chunks), ``bt`` frames of a compact ``bh x bw`` spatial
+        tile share one CTA and reuse the same loaded K/V stream across all temporal slices.
+        """
         pid_tile = tl.program_id(0)
         pid_bh = tl.program_id(1)
         n_tiles_y = tl.cdiv(h_lat, bh)
         n_tiles_x = tl.cdiv(w_lat, bw)
         tiles_per_frame = n_tiles_y * n_tiles_x
 
-        qt = pid_tile // tiles_per_frame
+        tb = pid_tile // tiles_per_frame
         rem = pid_tile % tiles_per_frame
         ty = rem // n_tiles_x
         tx = rem % n_tiles_x
 
-        offs_q = tl.arange(0, bh * bw)
-        qy = ty * bh + (offs_q // bw)
-        qx = tx * bw + (offs_q % bw)
-        q_valid = (qy < h_lat) & (qx < w_lat)
+        bhbw: tl.constexpr = bh * bw
+        offs_q = tl.arange(0, bt * bh * bw)
+        qt = tb * bt + (offs_q // bhbw)
+        sp = offs_q % bhbw
+        qy = ty * bh + (sp // bw)
+        qx = tx * bw + (sp % bw)
+        q_valid = (qt < t_lat) & (qy < h_lat) & (qx < w_lat)
         hw = h_lat * w_lat
         q_idx = qt * hw + qy * w_lat + qx
 
@@ -445,9 +455,11 @@ def win3d_clamped_gridreg_op(
     batch_size, num_heads, _, head_dim = qp_rot.shape
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
     out = torch.empty_like(qp_rot)
-    bh, bw, block_k = 8, 8, 64
-    num_stages = 3 if t_lat == 1 else 2
-    grid = (t_lat * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
+    if t_lat > 1:
+        bt, bh, bw, block_k, num_stages = 8, 4, 4, 64, 2
+    else:
+        bt, bh, bw, block_k, num_stages = 1, 8, 8, 64, 3
+    grid = (triton.cdiv(t_lat, bt) * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
     _win3d_clamped_gridreg_fwd_kernel[grid](
         qp_rot,
         qp_reg,
@@ -484,6 +496,7 @@ def win3d_clamped_gridreg_op(
         _RCP_LN2 / math.sqrt(head_dim),
         win_w=win_w,
         n_reg=n_reg,
+        bt=bt,
         bh=bh,
         bw=bw,
         block_k=block_k,
@@ -515,9 +528,11 @@ def _launch_win3d_clamped_gridreg_into(
     """Write fused 3D clamped-window attention directly into a ``[B, N_p, H, D]`` slice."""
     batch_size, num_heads, _, head_dim = qp_rot.shape
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
-    bh, bw, block_k = 8, 8, 64
-    num_stages = 3 if t_lat == 1 else 2
-    grid = (t_lat * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
+    if t_lat > 1:
+        bt, bh, bw, block_k, num_stages = 8, 4, 4, 64, 2
+    else:
+        bt, bh, bw, block_k, num_stages = 1, 8, 8, 64, 3
+    grid = (triton.cdiv(t_lat, bt) * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
     _win3d_clamped_gridreg_fwd_kernel[grid](
         qp_rot,
         qp_reg,
@@ -554,6 +569,7 @@ def _launch_win3d_clamped_gridreg_into(
         _RCP_LN2 / math.sqrt(head_dim),
         win_w=win_w,
         n_reg=n_reg,
+        bt=bt,
         bh=bh,
         bw=bw,
         block_k=block_k,
@@ -671,10 +687,14 @@ def win3d_clamped_gridreg_reference(
     w_lat: int,
     win_w: int,
     bilinear: bool,
-    tile_bh: int = 8,
-    tile_bw: int = 8,
+    tile_bh: int | None = None,
+    tile_bw: int | None = None,
 ) -> torch.Tensor:
     """Exact PyTorch FP32-accumulated reference matching ``_win3d_clamped_gridreg_fwd_kernel``."""
+    if tile_bh is None:
+        tile_bh = 4 if t_lat > 1 else 8
+    if tile_bw is None:
+        tile_bw = 4 if t_lat > 1 else 8
     batch_size, num_heads, n_p, head_dim = qp_rot.shape
     gh, gw = kr_grid.shape[2], kr_grid.shape[3]
     sm_scale = 1.0 / math.sqrt(head_dim)
@@ -1127,17 +1147,31 @@ class _UntiledTransformerBlock(nn.Module):
         )
         use_scale = bool(getattr(blk, "use_scale", False))
         compiling = torch.compiler.is_compiling()
-        if use_scale and getattr(blk, "scale1", None) is not None:
-            a_out = a_out * blk.scale1
-        if compiling:
+        scale1 = getattr(blk, "scale1", None) if use_scale else None
+        if scale1 is not None:
+            updated = None if compiling else try_scaled_residual_exact(hidden, a_out, scale1)
+            if updated is not None:
+                hidden = updated
+            elif compiling:
+                hidden = hidden + a_out * scale1
+            else:
+                hidden.add_(a_out * scale1)
+        elif compiling:
             hidden = hidden + a_out
         else:
             hidden.add_(a_out)
         del a_out
 
         f_out = self._run_ffn(hidden)
-        if use_scale and getattr(blk, "scale2", None) is not None:
-            f_out = f_out * blk.scale2
+        scale2 = getattr(blk, "scale2", None) if use_scale else None
+        if scale2 is not None:
+            updated = None if compiling else try_scaled_residual_exact(hidden, f_out, scale2)
+            if updated is not None:
+                return updated
+            if compiling:
+                return hidden + f_out * scale2
+            hidden.add_(f_out * scale2)
+            return hidden
         if compiling:
             return hidden + f_out
         hidden.add_(f_out)
