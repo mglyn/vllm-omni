@@ -8,7 +8,7 @@ anchored at coordinate (0, 0, 0). High-resolution decoding therefore falls back 
 overlapping 256px tiling (64px overlap), repeating ~1.88x-1.99x FFN and QKV compute
 across 15-60 tiles per clip.
 
-This module provides an opt-in, zero-training untiled decoding path that eliminates
+This module provides an opt-in untiled decoding path that eliminates
 overlapping tile compute while preserving near-lossless visual fidelity:
   1. Stride-matched FP32 spatial RoPE (step = 2/16) preserves local relative phase.
   2. Exact-cardinality clamped WxW sliding window attention gives every interior and

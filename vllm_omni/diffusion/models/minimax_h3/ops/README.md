@@ -65,7 +65,7 @@ validation criteria before changing the default path.
 
 ## Opt-in untiled window-register video decoder
 
-`ops/vae/untiled_window.py` provides an opt-in, zero-training untiled decoding
+`ops/vae/untiled_window.py` provides an opt-in untiled decoding
 path for the native non-causal `ViT3DDecoder` (enabled via
 `additional_config.video_vae_untiled_window=True` or
 `VLLM_OMNI_H3_VAE_UNTILED_WINDOW=1`). It replaces overlapping 256px tiling
