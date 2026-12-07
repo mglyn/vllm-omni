@@ -71,7 +71,20 @@ path for the native non-causal `ViT3DDecoder` (enabled via
 `VLLM_OMNI_H3_VAE_UNTILED_WINDOW=1`). It replaces overlapping 256px tiling
 with a single untiled pass combining stride-matched FP32 spatial RoPE,
 clamped 16x16 local spatial windows, and axis-selective spatially-anchored
-bilinear grid registers in a fused Triton custom op. Because this changes the
-receptive field from overlapping 256px tiles to a continuous untiled pass, it
-follows a near-lossless quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM
-against tiled reference on real 720p/1080p clips) and remains strictly opt-in.
+bilinear grid registers.
+
+The 3D clamped-window attention operator is isolated in `ops/vae/win3d_attention.py`
+behind a flat priority-ordered registry (`WIN3D_ATTENTION_BACKENDS`) mirroring
+`ops/vae/dispatch.py`:
+
+- Hardware-specific backends (currently `cuda_sm80_triton` for A100 SM80) and a
+  conservative cross-GPU Triton fallback (`triton_generic`) sit ahead of an
+  always-available, memory-safe pure-PyTorch fallback (`PYTORCH_FALLBACK_BACKEND`).
+- Adding a new accelerator backend (e.g., tuned SM89/SM90/SM100/SM120 Triton/CUTLASS,
+  ROCm/HIP, or Ascend NPU) only requires adding one `Win3DAttentionBackend` entry to
+  `WIN3D_ATTENTION_BACKENDS` without modifying `untiled_window.py`.
+
+Because untiled window-register decoding changes the receptive field from
+overlapping 256px tiles to a continuous untiled pass, it follows a near-lossless
+quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM against tiled reference on
+real 720p/1080p clips) and remains strictly opt-in.

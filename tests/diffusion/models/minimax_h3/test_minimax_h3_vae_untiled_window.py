@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from vllm_omni.diffusion.models.minimax_h3.ops.vae import win3d_attention
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.untiled_window import (
     UntiledWindowConfig,
     _UntiledWindowRunner,
@@ -21,6 +22,14 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.untiled_window import (
     merge_split_halo_strips,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
+)
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
+    PYTORCH_FALLBACK_BACKEND,
+    Win3DAttentionBackend,
+    _win3d_clamped_gridreg_tiled_fallback,
+    has_accelerated_win3d_attention_backend,
+    resolve_win3d_attention_backend,
+    win3d_clamped_gridreg_attn_into,
 )
 from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_untiled_window_config
 
@@ -212,3 +221,163 @@ def test_split_halo_slices_and_merge_exact_width(w_lat: int, world_size: int, ha
     merged = merge_split_halo_strips(strips, slices, ratio, _linear_blend)
     assert merged.shape == full.shape
     assert torch.allclose(merged, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("t_lat", [1, 2])
+@pytest.mark.parametrize("bilinear", [True, False])
+def test_tiled_pytorch_fallback_matches_dense_reference(t_lat: int, bilinear: bool):
+    torch.manual_seed(123)
+    h_lat, w_lat, heads, dim = 10, 12, 2, 64
+    n_p = t_lat * h_lat * w_lat
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
+    gh, gw = len(gy), len(gx)
+    qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
+    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
+    kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
+    vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
+    kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32) * 0.5
+    vr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32) * 0.5
+
+    out_tiled = _win3d_clamped_gridreg_tiled_fallback(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=bilinear,
+    )
+    out_ref = win3d_clamped_gridreg_reference(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=bilinear,
+    )
+    assert torch.allclose(out_tiled, out_ref, atol=1e-6, rtol=1e-5)
+
+
+def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
+    cpu = torch.device("cpu")
+    assert resolve_win3d_attention_backend(cpu) is PYTORCH_FALLBACK_BACKEND
+    assert not has_accelerated_win3d_attention_backend(cpu)
+
+    torch.manual_seed(9)
+    t_lat, h_lat, w_lat, heads, dim = 2, 10, 12, 2, 64
+    n_p = t_lat * h_lat * w_lat
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
+    gh, gw = len(gy), len(gx)
+    qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
+    kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
+    vr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
+    expected = win3d_clamped_gridreg_reference(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=True,
+    )
+
+    # 1. A hardware backend that declines at runtime (returns None) falls through to default fallback.
+    calls: list[str] = []
+
+    def _declining_fwd(*_args):
+        calls.append("declined")
+        return None
+
+    declining_backend = Win3DAttentionBackend(
+        name="mock_declining_hw",
+        supports=lambda dev: dev.type == "cpu",
+        forward=_declining_fwd,
+        forward_into=None,
+        is_accelerated=True,
+    )
+    monkeypatch.setattr(
+        win3d_attention,
+        "WIN3D_ATTENTION_BACKENDS",
+        (declining_backend, PYTORCH_FALLBACK_BACKEND),
+    )
+    assert resolve_win3d_attention_backend(cpu) is declining_backend
+    assert has_accelerated_win3d_attention_backend(cpu)
+
+    out_bnhd = torch.empty((1, n_p, heads, dim), dtype=torch.float32)
+    win3d_clamped_gridreg_attn_into(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        out_bnhd,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=True,
+    )
+    assert calls == ["declined"]
+    assert torch.allclose(out_bnhd, expected.transpose(1, 2), atol=1e-6, rtol=1e-5)
+
+    # 2. A plugged-in hardware backend implementing only `forward` is used directly (and adapted for `_into`).
+    sentinel = torch.full_like(qp_rot, 3.25)
+    custom_backend = Win3DAttentionBackend(
+        name="mock_custom_hw",
+        supports=lambda dev: dev.type == "cpu",
+        forward=lambda *_args: sentinel,
+        forward_into=None,
+        is_accelerated=True,
+    )
+    monkeypatch.setattr(
+        win3d_attention,
+        "WIN3D_ATTENTION_BACKENDS",
+        (custom_backend, PYTORCH_FALLBACK_BACKEND),
+    )
+    out_custom = win3d_clamped_gridreg_op(
+        qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True
+    )
+    assert torch.equal(out_custom, sentinel)
+    out_bnhd.zero_()
+    win3d_clamped_gridreg_attn_into(
+        qp_rot,
+        qp_reg,
+        kp_rot,
+        vp,
+        kr_grid,
+        vr_grid,
+        gy,
+        gx,
+        out_bnhd,
+        t_lat=t_lat,
+        h_lat=h_lat,
+        w_lat=w_lat,
+        win_w=8,
+        bilinear=True,
+    )
+    assert torch.equal(out_bnhd, sentinel.transpose(1, 2))
