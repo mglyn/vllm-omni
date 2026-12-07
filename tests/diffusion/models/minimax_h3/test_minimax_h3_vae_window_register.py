@@ -25,8 +25,10 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register import (
     _validate_vit3d_decoder_contract,
     _WindowRegisterRunner,
     build_grid_anchors,
+    compute_split_halo_grid_2d,
     compute_split_halo_slices,
     install_h3_vae_window_register,
+    merge_split_halo_grid_2d,
     merge_split_halo_strips,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
@@ -117,6 +119,7 @@ def test_build_grid_anchors_coverage_and_bounds():
 def test_config_validation_and_resolution(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", raising=False)
     monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT", raising=False)
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: None,
@@ -125,10 +128,11 @@ def test_config_validation_and_resolution(monkeypatch):
 
     monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", "1")
     monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", "8")
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT", "6")
     cfg = _resolve_window_register_config()
-    assert cfg == WindowRegisterConfig(grid_stride=8)
+    assert cfg == WindowRegisterConfig(grid_stride=8, halo_lat=6)
 
-    # additional_config takes precedence and rejects non-bool values.
+    # additional_config takes precedence and rejects non-bool / non-int values.
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: SimpleNamespace(additional_config={"video_vae_window_register": False}),
@@ -137,9 +141,26 @@ def test_config_validation_and_resolution(monkeypatch):
 
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: SimpleNamespace(
+            additional_config={"video_vae_window_register": True, "video_vae_window_register_halo_lat": 8}
+        ),
+    )
+    assert _resolve_window_register_config() == WindowRegisterConfig(grid_stride=8, halo_lat=8)
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: SimpleNamespace(additional_config={"video_vae_window_register": "yes"}),
     )
     with pytest.raises(ValueError, match="must be a boolean"):
+        _resolve_window_register_config()
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: SimpleNamespace(
+            additional_config={"video_vae_window_register": True, "video_vae_window_register_halo_lat": True}
+        ),
+    )
+    with pytest.raises(ValueError, match="must be an int"):
         _resolve_window_register_config()
 
     with pytest.raises(ValueError, match="even integer"):
@@ -200,7 +221,10 @@ def test_cpu_custom_op_matches_reference():
     assert torch.allclose(out_op, out_ref, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize(("w_lat", "world_size", "halo_lat"), [(80, 2, 8), (120, 2, 8), (81, 2, 8), (120, 4, 8)])
+@pytest.mark.parametrize(
+    ("w_lat", "world_size", "halo_lat"),
+    [(80, 2, 4), (80, 2, 8), (120, 2, 8), (81, 2, 4), (84, 4, 4), (120, 4, 8)],
+)
 def test_split_halo_slices_and_merge_exact_width(w_lat: int, world_size: int, halo_lat: int):
     ratio = 16
     slices, strip_w, _ = compute_split_halo_slices(w_lat, world_size, halo_lat)
@@ -209,6 +233,8 @@ def test_split_halo_slices_and_merge_exact_width(w_lat: int, world_size: int, ha
     assert slices[-1][1] == w_lat
     for start, end in slices:
         assert end - start == strip_w
+    for (_, end_prev), (start_next, _) in zip(slices[:-1], slices[1:]):
+        assert end_prev - start_next >= halo_lat
 
     # Linear ramp across full pixel width should reconstruct identically after feather blending.
     full = torch.linspace(0.0, 1.0, w_lat * ratio).view(1, 1, 1, 1, w_lat * ratio)
@@ -216,11 +242,141 @@ def test_split_halo_slices_and_merge_exact_width(w_lat: int, world_size: int, ha
 
     def _linear_blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Tensor:
         w = torch.arange(extent, dtype=a.dtype) / extent
+        shape = [1] * a.ndim
+        shape[dim] = extent
+        w = w.view(shape)
         return a * (1.0 - w) + b * w
 
     merged = merge_split_halo_strips(strips, slices, ratio, _linear_blend)
     assert merged.shape == full.shape
     assert torch.allclose(merged, full, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("h_lat", "w_lat", "world_size", "halo_lat", "expected_grid"),
+    [
+        (48, 84, 2, 4, (1, 2)),
+        (84, 48, 2, 4, (2, 1)),
+        (48, 84, 4, 4, (2, 2)),
+        (84, 48, 4, 4, (2, 2)),
+        (48, 84, 8, 4, (2, 4)),
+        (84, 48, 8, 4, (4, 2)),
+        (36, 64, 8, 4, (2, 4)),
+        (45, 80, 8, 4, (2, 4)),
+        (68, 120, 8, 4, (2, 4)),
+        (48, 84, 8, 8, (2, 4)),
+        (36, 64, 8, 8, (2, 4)),
+        (48, 84, 6, 4, (2, 3)),
+    ],
+)
+def test_split_halo_grid_2d_selection_and_exact_merge(
+    h_lat: int,
+    w_lat: int,
+    world_size: int,
+    halo_lat: int,
+    expected_grid: tuple[int, int],
+):
+    ratio = 16
+    grid = compute_split_halo_grid_2d(h_lat, w_lat, world_size, window_size=16, halo_lat=halo_lat)
+    assert grid is not None
+    ph, pw, h_slices, w_slices = grid
+    assert (ph, pw) == expected_grid
+    assert ph * pw == world_size
+    assert h_slices[0][0] == 0 and h_slices[-1][1] == h_lat
+    assert w_slices[0][0] == 0 and w_slices[-1][1] == w_lat
+
+    strip_h = h_slices[0][1] - h_slices[0][0]
+    strip_w = w_slices[0][1] - w_slices[0][0]
+    assert all(e - s == strip_h for s, e in h_slices)
+    assert all(e - s == strip_w for s, e in w_slices)
+    if ph > 1:
+        assert strip_h >= 16
+        assert all(h_slices[i + 2][0] >= h_slices[i][1] for i in range(ph - 2))
+    if pw > 1:
+        assert strip_w >= 16
+        assert all(w_slices[i + 2][0] >= w_slices[i][1] for i in range(pw - 2))
+
+    # 2D bilinear ramp must reconstruct identically after sequential W-then-H feather blending.
+    ry = torch.linspace(0.0, 1.0, h_lat * ratio).view(1, 1, 1, h_lat * ratio, 1)
+    rx = torch.linspace(0.0, 2.0, w_lat * ratio).view(1, 1, 1, 1, w_lat * ratio)
+    full = (ry + rx).expand(1, 1, 1, h_lat * ratio, w_lat * ratio).contiguous()
+    tiles = [
+        full[..., hs * ratio : he * ratio, ws * ratio : we * ratio].clone()
+        for hs, he in h_slices
+        for ws, we in w_slices
+    ]
+
+    def _linear_blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Tensor:
+        w = torch.arange(extent, dtype=a.dtype) / extent
+        shape = [1] * a.ndim
+        shape[dim] = extent
+        w = w.view(shape)
+        return a * (1.0 - w) + b * w
+
+    merged = merge_split_halo_grid_2d(tiles, h_slices, w_slices, ratio, _linear_blend)
+    assert merged.shape == full.shape
+    assert torch.allclose(merged, full, atol=1e-5)
+
+
+def test_split_halo_grid_2d_fallback_and_8rank_runner_decode(monkeypatch):
+    # Tiny 32x32 latent cannot be cleanly split across 8 GPUs with window_size=16.
+    assert compute_split_halo_grid_2d(32, 32, world_size=8, window_size=16, halo_lat=4) is None
+
+    # Simulate an 8-rank runner decode on both landscape (48x84) and portrait (84x48) latents.
+    klvae = _DummyKLVAE().eval()
+
+    def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Tensor:
+        w = torch.arange(extent, device=a.device, dtype=a.dtype) / extent
+        shape = [1] * a.ndim
+        shape[dim] = extent
+        w = w.view(shape)
+        return a * (1.0 - w) + b * w
+
+    klvae.blend = _blend
+    runner = _WindowRegisterRunner(klvae, klvae.tiled_decode, WindowRegisterConfig(halo_lat=4), compile_blocks=False)
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register.has_accelerated_win3d_attention_backend",
+        lambda _dev: True,
+    )
+
+    for h_lat, w_lat in ((48, 84), (84, 48)):
+        z = torch.randn(1, 4, 1, h_lat, w_lat)
+        # Synthetic pixel decode preserving exact spatial coordinates via linear ramp.
+        full_y = torch.linspace(0.0, 1.0, h_lat * 16).view(1, 1, 1, h_lat * 16, 1)
+        full_x = torch.linspace(0.0, 1.0, w_lat * 16).view(1, 1, 1, 1, w_lat * 16)
+        full_expected = (full_y + full_x).expand(1, 3, 4, h_lat * 16, w_lat * 16).contiguous()
+
+        grid = compute_split_halo_grid_2d(h_lat, w_lat, 8, 16, 4)
+        assert grid is not None
+        _, pw, h_slices, w_slices = grid
+
+        rank_outputs: list[torch.Tensor] = []
+        for rank in range(8):
+            r, c = divmod(rank, pw)
+            hs, he = h_slices[r]
+            ws, we = w_slices[c]
+            rank_outputs.append(full_expected[..., hs * 16 : he * 16, ws * 16 : we * 16].clone())
+
+        seen_sub_shapes: list[tuple[int, ...]] = []
+        monkeypatch.setattr(runner, "_parallel_state", lambda: (3, 8, object()))
+
+        def _fake_decode_chunk(z_sub: torch.Tensor) -> torch.Tensor:
+            seen_sub_shapes.append(tuple(z_sub.shape))
+            return rank_outputs[3]
+
+        def _fake_all_gather(out_list: list[torch.Tensor], local_tensor: torch.Tensor, group=None) -> None:
+            for idx, tensor in enumerate(rank_outputs):
+                assert out_list[idx].shape == tensor.shape == local_tensor.shape
+                out_list[idx].copy_(tensor)
+
+        monkeypatch.setattr(runner, "_decode_single_chunk", _fake_decode_chunk)
+        monkeypatch.setattr(torch.distributed, "all_gather", _fake_all_gather)
+
+        out = runner.decode(z)
+        assert len(seen_sub_shapes) == 1
+        assert out.shape == full_expected.shape
+        assert torch.allclose(out, full_expected, atol=1e-5)
 
 
 @pytest.mark.parametrize("t_lat", [1, 2])

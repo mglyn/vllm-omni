@@ -84,6 +84,12 @@ behind a flat priority-ordered registry (`WIN3D_ATTENTION_BACKENDS`) mirroring
   ROCm/HIP, or Ascend NPU) only requires adding one `Win3DAttentionBackend` entry to
   `WIN3D_ATTENTION_BACKENDS` without modifying `window_register.py`.
 
+Under multi-GPU `parallel_tiling`, `window_register.py` partitions each latent frame
+across an aspect-aware 2D spatial grid (`P_h x P_w = sp_size`, e.g., `1x2`/`2x1` on 2 GPUs,
+`2x2` on 4 GPUs, `2x4`/`4x2` on 8 GPUs) with a narrow seam halo (default `halo_lat=4`, 64px),
+requiring zero inter-layer communication across all 36 blocks and a single `all_gather`
+followed by 2D linear feather blending.
+
 Because window-register decoding changes the receptive field from
 overlapping 256px tiles to a single overlap-free pass, it follows a near-lossless
 quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM against tiled reference on

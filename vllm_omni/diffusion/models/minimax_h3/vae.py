@@ -52,6 +52,7 @@ _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
 # Opt-in shift-equivariant window-register video decoder acceleration.
 _VAE_WINDOW_REGISTER_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER"
 _VAE_WINDOW_REGISTER_GRID_STRIDE_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE"
+_VAE_WINDOW_REGISTER_HALO_LAT_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT"
 
 
 logger = init_logger(__name__)
@@ -118,7 +119,18 @@ def _resolve_window_register_config() -> WindowRegisterConfig | None:
         except ValueError as exc:
             raise ValueError(f"{_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV} must be an integer, got {raw_stride!r}") from exc
 
-    return WindowRegisterConfig(grid_stride=grid_stride)
+    if "video_vae_window_register_halo_lat" in additional:
+        halo_lat = additional["video_vae_window_register_halo_lat"]
+        if isinstance(halo_lat, bool) or not isinstance(halo_lat, int):
+            raise ValueError("MiniMax H3 additional_config.video_vae_window_register_halo_lat must be an int")
+    else:
+        raw_halo = os.environ.get(_VAE_WINDOW_REGISTER_HALO_LAT_ENV, "4").strip()
+        try:
+            halo_lat = int(raw_halo)
+        except ValueError as exc:
+            raise ValueError(f"{_VAE_WINDOW_REGISTER_HALO_LAT_ENV} must be an integer, got {raw_halo!r}") from exc
+
+    return WindowRegisterConfig(grid_stride=grid_stride, halo_lat=halo_lat)
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:

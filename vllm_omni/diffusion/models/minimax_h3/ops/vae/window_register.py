@@ -16,8 +16,10 @@ overlapping tile compute while preserving near-lossless visual fidelity:
   3. Axis-selective spatially-anchored Grid Registers preserve in-distribution temporal
      RoPE while anchoring spatial register context to local 16x16 regions with smooth
      bilinear interpolation inside a fused online-softmax Triton kernel.
-  4. Multi-GPU parallel_tiling splits along the horizontal axis with a narrow halo
-     instead of tiling every 256px window, requiring zero inter-layer communication.
+  4. Multi-GPU parallel_tiling partitions the latent frame across an aspect-aware
+     2D spatial grid (P_h x P_w = sp_size, e.g. 1x2/2x1 on 2 GPUs, 2x2 on 4 GPUs,
+     2x4/4x2 on 8 GPUs) with a narrow seam halo (default 4 latent tokens = 64px),
+     requiring zero inter-layer communication and one all_gather + 2D feather blend.
 
 Because window-register decoding is near-lossless (~37-41 dB PSNR vs tiled)
 rather than bitwise-identical to overlapping 256px tiling, it is strictly opt-in via
@@ -64,7 +66,7 @@ class WindowRegisterConfig:
     window_size: int = 16
     grid_stride: int = 16
     bilinear: bool = True
-    halo_lat: int = 8
+    halo_lat: int = 4
     compile_blocks: bool = False
 
     def __post_init__(self) -> None:
@@ -678,34 +680,74 @@ def build_grid_anchors(
 
 
 def compute_split_halo_slices(
-    w_lat: int,
+    axis_len: int,
     world_size: int,
     halo_lat: int,
 ) -> tuple[list[tuple[int, int]], int, int]:
-    """Compute equal-width horizontal latent slices for multi-GPU split-halo decode.
+    """Compute equal-length 1D latent slices for multi-GPU split-halo decode.
 
-    Returns ``(slices, strip_w, pad_last)`` where each ``(start, end)`` has exact width
-    ``strip_w`` so ``dist.all_gather`` uses uniform tensor shapes across all ranks.
+    Returns ``(slices, strip_len, pad_last)`` where each ``(start, end)`` has exact
+    length ``strip_len`` so ``dist.all_gather`` uses uniform tensor shapes across all
+    ranks, while guaranteeing every adjacent seam has overlap ``>= halo_lat`` whenever
+    ``strip_len < axis_len``.
     """
     if world_size <= 1:
-        return [(0, w_lat)], w_lat, 0
-    base_span = math.ceil(w_lat / world_size)
-    half_h = halo_lat // 2
-    strip_w = min(w_lat, base_span + halo_lat)
-    if strip_w <= 0:
-        raise ValueError(f"invalid strip width for w_lat={w_lat}, world_size={world_size}")
+        return [(0, axis_len)], axis_len, 0
+    strip_len = min(axis_len, math.ceil((axis_len + (world_size - 1) * halo_lat) / world_size))
+    if strip_len <= 0:
+        raise ValueError(f"invalid strip length for axis_len={axis_len}, world_size={world_size}")
 
+    span = axis_len - strip_len
     slices: list[tuple[int, int]] = []
     for rank in range(world_size):
-        if rank == 0:
-            start = 0
-        elif rank == world_size - 1:
-            start = max(0, w_lat - strip_w)
-        else:
-            ideal = rank * base_span - half_h
-            start = min(max(0, ideal), max(0, w_lat - strip_w))
-        slices.append((start, start + strip_w))
-    return slices, strip_w, 0
+        start = (rank * span) // (world_size - 1)
+        slices.append((start, start + strip_len))
+    return slices, strip_len, 0
+
+
+def compute_split_halo_grid_2d(
+    h_lat: int,
+    w_lat: int,
+    world_size: int,
+    window_size: int,
+    halo_lat: int,
+) -> tuple[int, int, list[tuple[int, int]], list[tuple[int, int]]] | None:
+    """Choose the minimum-redundancy 2D spatial grid ``(P_h, P_w)`` with ``P_h * P_w == world_size``.
+
+    Supports arbitrary factorizable GPU counts (e.g., 2 -> 1x2/2x1, 4 -> 2x2, 8 -> 2x4/4x2)
+    for both landscape and portrait aspect ratios while enforcing:
+      1. Every split axis has local strip length ``>= window_size`` and ``< axis_len``.
+      2. No triple-overlap across non-adjacent strips so sequential 2-way feather blending
+         is exact on every seam.
+
+    Returns ``(ph, pw, h_slices, w_slices)`` or ``None`` if no valid factorization exists.
+    """
+    if world_size <= 1:
+        return 1, 1, [(0, h_lat)], [(0, w_lat)]
+
+    best: tuple[tuple[int, int, int], int, int, list[tuple[int, int]], list[tuple[int, int]]] | None = None
+    for ph in range(1, world_size + 1):
+        if world_size % ph != 0:
+            continue
+        pw = world_size // ph
+        h_slices, strip_h, _ = compute_split_halo_slices(h_lat, ph, halo_lat)
+        w_slices, strip_w, _ = compute_split_halo_slices(w_lat, pw, halo_lat)
+        if ph > 1 and (strip_h < window_size or strip_h >= h_lat):
+            continue
+        if pw > 1 and (strip_w < window_size or strip_w >= w_lat):
+            continue
+        if any(h_slices[i + 2][0] < h_slices[i][1] for i in range(ph - 2)):
+            continue
+        if any(w_slices[i + 2][0] < w_slices[i][1] for i in range(pw - 2)):
+            continue
+        score = (strip_h * strip_w, (ph - 1) + (pw - 1), abs(strip_h - strip_w))
+        if best is None or score < best[0]:
+            best = (score, ph, pw, h_slices, w_slices)
+
+    if best is None:
+        return None
+    _, ph, pw, h_slices, w_slices = best
+    return ph, pw, h_slices, w_slices
 
 
 def merge_split_halo_strips(
@@ -713,8 +755,12 @@ def merge_split_halo_strips(
     slices: list[tuple[int, int]],
     vae_ratio: int,
     blend_fn: Any,
+    *,
+    dim: int = -1,
 ) -> torch.Tensor:
-    """Feather-blend horizontally split decoded strips back to the exact full width."""
+    """Feather-blend 1D split decoded strips along ``dim`` (``-1`` for W, ``-2`` for H)."""
+    if dim not in (-1, -2):
+        raise ValueError(f"merge_split_halo_strips only supports dim=-1 or dim=-2, got {dim}")
     if len(strips) == 1:
         return strips[0]
     acc = strips[0]
@@ -722,13 +768,35 @@ def merge_split_halo_strips(
     for strip, (start_lat, end_lat) in zip(strips[1:], slices[1:]):
         ov_lat = acc_end_lat - start_lat
         if ov_lat <= 0:
-            acc = torch.cat([acc, strip], dim=-1)
+            acc = torch.cat([acc, strip], dim=dim)
         else:
             ov_px = ov_lat * vae_ratio
-            blended = blend_fn(acc[..., -ov_px:], strip[..., :ov_px], ov_px, dim=-1)
-            acc = torch.cat([acc[..., :-ov_px], blended, strip[..., ov_px:]], dim=-1)
+            if dim == -1:
+                blended = blend_fn(acc[..., -ov_px:], strip[..., :ov_px], ov_px, dim=-1)
+                acc = torch.cat([acc[..., :-ov_px], blended, strip[..., ov_px:]], dim=-1)
+            else:
+                blended = blend_fn(acc[..., -ov_px:, :], strip[..., :ov_px, :], ov_px, dim=-2)
+                acc = torch.cat([acc[..., :-ov_px, :], blended, strip[..., ov_px:, :]], dim=-2)
         acc_end_lat = end_lat
     return acc
+
+
+def merge_split_halo_grid_2d(
+    tiles: list[torch.Tensor],
+    h_slices: list[tuple[int, int]],
+    w_slices: list[tuple[int, int]],
+    vae_ratio: int,
+    blend_fn: Any,
+) -> torch.Tensor:
+    """Feather-blend a row-major ``(P_h x P_w)`` list of decoded tiles back to the full frame."""
+    ph, pw = len(h_slices), len(w_slices)
+    if len(tiles) != ph * pw:
+        raise ValueError(f"expected {ph * pw} tiles for {ph}x{pw} grid, got {len(tiles)}")
+    rows = [
+        merge_split_halo_strips(tiles[row * pw : (row + 1) * pw], w_slices, vae_ratio, blend_fn, dim=-1)
+        for row in range(ph)
+    ]
+    return merge_split_halo_strips(rows, h_slices, vae_ratio, blend_fn, dim=-2)
 
 
 def _apply_rope_inline(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -1414,16 +1482,19 @@ class _WindowRegisterRunner:
         if sp_size <= 1:
             return self._decode_single_chunk(z)
 
-        w_lat = int(z.shape[-1])
-        if w_lat < sp_size * self.config.window_size:
+        h_lat, w_lat = int(z.shape[-2]), int(z.shape[-1])
+        grid = compute_split_halo_grid_2d(h_lat, w_lat, sp_size, self.config.window_size, self.config.halo_lat)
+        if grid is None:
             return self.reference_tiled_decode(z)
 
-        slices, _, _ = compute_split_halo_slices(w_lat, sp_size, self.config.halo_lat)
-        start_lat, end_lat = slices[sp_rank]
-        local_dec = self._decode_single_chunk(z[..., start_lat:end_lat].contiguous()).contiguous()
+        _, pw, h_slices, w_slices = grid
+        row_idx, col_idx = divmod(sp_rank, pw)
+        h_start, h_end = h_slices[row_idx]
+        w_start, w_end = w_slices[col_idx]
+        local_dec = self._decode_single_chunk(z[..., h_start:h_end, w_start:w_end].contiguous()).contiguous()
         gathered = [torch.empty_like(local_dec) for _ in range(sp_size)]
         dist.all_gather(gathered, local_dec, group=group)
-        return merge_split_halo_strips(gathered, slices, int(self.klvae.vae_ratio), self.klvae.blend)
+        return merge_split_halo_grid_2d(gathered, h_slices, w_slices, int(self.klvae.vae_ratio), self.klvae.blend)
 
 
 def install_h3_vae_window_register(
@@ -1479,8 +1550,10 @@ def install_h3_vae_window_register(
 __all__ = [
     "WindowRegisterConfig",
     "build_grid_anchors",
+    "compute_split_halo_grid_2d",
     "compute_split_halo_slices",
     "install_h3_vae_window_register",
+    "merge_split_halo_grid_2d",
     "merge_split_halo_strips",
     "win3d_clamped_gridreg_op",
     "win3d_clamped_gridreg_reference",
