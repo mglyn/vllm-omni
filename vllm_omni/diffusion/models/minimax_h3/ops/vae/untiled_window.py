@@ -417,6 +417,188 @@ if HAS_TRITON:
         v_raw = tl.load(qkv_ptr + base_qkv + (2 * head_dim + offs_d[None, :]), mask=n_valid[:, None], other=0.0)
         tl.store(vp_ptr + base_out + offs_d[None, :], v_raw, mask=n_valid[:, None])
 
+    @triton.jit
+    def _qkv_reg_norm_grid_kernel(
+        qkv_reg_ptr,
+        qr_sdpa_ptr,
+        kr_grid_ptr,
+        vr_grid_ptr,
+        k_sdpa_ptr,
+        v_sdpa_ptr,
+        stride_qkv_n,
+        stride_qkv_h,
+        stride_qr_g,
+        stride_qr_h,
+        stride_qr_r,
+        stride_gr_h,
+        stride_gr_g,
+        stride_gr_r,
+        stride_ks_g,
+        stride_ks_h,
+        stride_ks_n,
+        n_box,
+        n_s,
+        eps_q,
+        eps_k,
+        r_pow2: tl.constexpr,
+        head_dim: tl.constexpr,
+    ):
+        """Fuse register Q/K unit-RMSNorm, grid layout pack, and SDPA tail fill in one launch."""
+        pid_g = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_r = tl.arange(0, r_pow2)
+        r_valid = offs_r < n_s
+        offs_d = tl.arange(0, head_dim)
+        m = r_valid[:, None]
+
+        tok_idx = pid_g * n_s + offs_r
+        base_qkv = tok_idx[:, None] * stride_qkv_n + pid_h * stride_qkv_h
+        q_raw = tl.load(qkv_reg_ptr + base_qkv + offs_d[None, :], mask=m, other=0.0).to(tl.float32)
+        k_raw = tl.load(qkv_reg_ptr + base_qkv + (head_dim + offs_d[None, :]), mask=m, other=0.0).to(tl.float32)
+        v_raw = tl.load(qkv_reg_ptr + base_qkv + (2 * head_dim + offs_d[None, :]), mask=m, other=0.0)
+
+        out_ty = qr_sdpa_ptr.dtype.element_ty
+        q_rstd = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1) / head_dim + eps_q)[:, None]
+        k_rstd = tl.rsqrt(tl.sum(k_raw * k_raw, axis=1) / head_dim + eps_k)[:, None]
+        q_norm = (q_raw * q_rstd).to(out_ty)
+        k_norm = (k_raw * k_rstd).to(out_ty)
+
+        tl.store(
+            qr_sdpa_ptr + pid_g * stride_qr_g + pid_h * stride_qr_h + offs_r[:, None] * stride_qr_r + offs_d[None, :],
+            q_norm,
+            mask=m,
+        )
+        gr_offs = pid_h * stride_gr_h + pid_g * stride_gr_g + offs_r[:, None] * stride_gr_r + offs_d[None, :]
+        tl.store(kr_grid_ptr + gr_offs, k_norm, mask=m)
+        tl.store(vr_grid_ptr + gr_offs, v_raw, mask=m)
+
+        sdpa_offs = (
+            pid_g * stride_ks_g + pid_h * stride_ks_h + (n_box + offs_r[:, None]) * stride_ks_n + offs_d[None, :]
+        )
+        tl.store(k_sdpa_ptr + sdpa_offs, k_norm, mask=m)
+        tl.store(v_sdpa_ptr + sdpa_offs, v_raw, mask=m)
+
+    @triton.jit
+    def _reg_box_gather_rope_kernel(
+        kp_norm_ptr,
+        vp_ptr,
+        flat_box_idx_ptr,
+        cos_tile_ptr,
+        sin_tile_ptr,
+        k_sdpa_ptr,
+        v_sdpa_ptr,
+        stride_kn_n,
+        stride_kn_h,
+        stride_vp_h,
+        stride_vp_n,
+        stride_cos_n,
+        stride_ks_g,
+        stride_ks_h,
+        stride_ks_n,
+        n_box,
+        num_heads,
+        block_b: tl.constexpr,
+        head_dim: tl.constexpr,
+        rot_half: tl.constexpr,
+        rot_pow2: tl.constexpr,
+        pass_dim: tl.constexpr,
+        pass_pow2: tl.constexpr,
+        has_pass: tl.constexpr,
+    ):
+        """Fuse local register-box gather, tile RoPE, and BHND SDPA packing into one launch."""
+        pid_b = tl.program_id(0)
+        pid_gh = tl.program_id(1)
+        pid_g = pid_gh // num_heads
+        pid_h = pid_gh % num_heads
+
+        offs_b = pid_b * block_b + tl.arange(0, block_b)
+        b_valid = offs_b < n_box
+        idx = tl.load(flat_box_idx_ptr + pid_g * n_box + offs_b, mask=b_valid, other=0)
+
+        offs_r = tl.arange(0, rot_pow2)
+        r_valid = offs_r < rot_half
+        mr = b_valid[:, None] & r_valid[None, :]
+
+        out_ty = k_sdpa_ptr.dtype.element_ty
+        base_kn = idx[:, None] * stride_kn_n + pid_h * stride_kn_h
+        k1 = tl.load(kp_norm_ptr + base_kn + offs_r[None, :], mask=mr, other=0.0).to(tl.float32)
+        k2 = tl.load(kp_norm_ptr + base_kn + (rot_half + offs_r[None, :]), mask=mr, other=0.0).to(tl.float32)
+
+        base_cos = offs_b[:, None] * stride_cos_n
+        c1 = tl.load(cos_tile_ptr + base_cos + offs_r[None, :], mask=mr, other=1.0).to(out_ty).to(tl.float32)
+        c2 = (
+            tl.load(cos_tile_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=1.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+        s1 = tl.load(sin_tile_ptr + base_cos + offs_r[None, :], mask=mr, other=0.0).to(out_ty).to(tl.float32)
+        s2 = (
+            tl.load(sin_tile_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=0.0)
+            .to(out_ty)
+            .to(tl.float32)
+        )
+
+        base_out = pid_g * stride_ks_g + pid_h * stride_ks_h + offs_b[:, None] * stride_ks_n
+        tl.store(k_sdpa_ptr + base_out + offs_r[None, :], (k1 * c1 - k2 * s1).to(out_ty), mask=mr)
+        tl.store(k_sdpa_ptr + base_out + (rot_half + offs_r[None, :]), (k2 * c2 + k1 * s2).to(out_ty), mask=mr)
+
+        if has_pass:
+            offs_p = tl.arange(0, pass_pow2)
+            p_valid = offs_p < pass_dim
+            mp = b_valid[:, None] & p_valid[None, :]
+            rot_dim = 2 * rot_half
+            kp_val = tl.load(kp_norm_ptr + base_kn + (rot_dim + offs_p[None, :]), mask=mp, other=0.0)
+            tl.store(k_sdpa_ptr + base_out + (rot_dim + offs_p[None, :]), kp_val, mask=mp)
+
+        offs_d = tl.arange(0, head_dim)
+        v_val = tl.load(
+            vp_ptr + pid_h * stride_vp_h + idx[:, None] * stride_vp_n + offs_d[None, :],
+            mask=b_valid[:, None],
+            other=0.0,
+        )
+        tl.store(v_sdpa_ptr + base_out + offs_d[None, :], v_val, mask=b_valid[:, None])
+
+    @triton.jit
+    def _fused_scaled_res_rmsnorm_kernel(
+        residual_ptr,
+        branch_ptr,
+        scale_ptr,
+        norm_w_ptr,
+        out_nx_ptr,
+        stride_res_row,
+        stride_br_row,
+        stride_out_row,
+        eps,
+        hidden_size: tl.constexpr,
+        block_n: tl.constexpr,
+        has_branch: tl.constexpr,
+        has_scale: tl.constexpr,
+        has_norm: tl.constexpr,
+        has_norm_w: tl.constexpr,
+    ):
+        """Fuse in-place scaled residual update (FP32) + weighted RMSNorm + FP16/BF16 cast."""
+        row = tl.program_id(0)
+        cols = tl.arange(0, block_n)
+        mask = cols < hidden_size
+
+        h = tl.load(residual_ptr + row * stride_res_row + cols, mask=mask, other=0.0).to(tl.float32)
+        if has_branch:
+            b = tl.load(branch_ptr + row * stride_br_row + cols, mask=mask, other=0.0).to(tl.float32)
+            if has_scale:
+                s = tl.load(scale_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+                h = h + b * s
+            else:
+                h = h + b
+            tl.store(residual_ptr + row * stride_res_row + cols, h.to(residual_ptr.dtype.element_ty), mask=mask)
+
+        if has_norm:
+            rstd = tl.rsqrt(tl.sum(h * h, axis=0) / hidden_size + eps)
+            nx = h * rstd
+            if has_norm_w:
+                nw = tl.load(norm_w_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+                nx = nx * nw
+            tl.store(out_nx_ptr + row * stride_out_row + cols, nx.to(out_nx_ptr.dtype.element_ty), mask=mask)
+
 
 @torch.library.custom_op("vllm_omni::minimax_h3_win3d_clamped_gridreg", mutates_args=())
 def win3d_clamped_gridreg_op(
@@ -651,6 +833,192 @@ def _try_fused_qkv_patch_prep(
         num_warps=4,
     )
     return qp_rot, qp_reg, kp_rot, vp, kp_norm
+
+
+def _try_fused_reg_prep(
+    qkv: torch.Tensor,
+    *,
+    n_p: int,
+    gh: int,
+    gw: int,
+    n_s: int,
+    n_box: int,
+    eps_q: float,
+    eps_k: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fuse register Q/K unit-RMSNorm, grid layout pack, and SDPA tail fill."""
+    if (
+        not HAS_TRITON
+        or not qkv.is_cuda
+        or qkv.dtype not in (torch.float16, torch.bfloat16)
+        or qkv.shape[0] != 1
+        or qkv.stride(-1) != 1
+        or n_s <= 0
+        or n_s > _SUPPORTED_MAX_REGISTERS
+    ):
+        return None
+    _, _, num_heads, three_d = qkv.shape
+    head_dim = three_d // 3
+    if head_dim not in (64, 128):
+        return None
+
+    n_g = gh * gw
+    r_pow2 = max(2, 1 << (n_s - 1).bit_length())
+    qkv_reg = qkv[0, n_p:]
+    qr_sdpa = torch.empty((n_g, num_heads, n_s, head_dim), device=qkv.device, dtype=qkv.dtype)
+    kr_grid = torch.empty((1, num_heads, gh, gw, n_s, head_dim), device=qkv.device, dtype=qkv.dtype)
+    vr_grid = torch.empty_like(kr_grid)
+    k_sdpa = torch.empty((n_g, num_heads, n_box + n_s, head_dim), device=qkv.device, dtype=qkv.dtype)
+    v_sdpa = torch.empty_like(k_sdpa)
+
+    kr_flat = kr_grid.view(num_heads, n_g, n_s, head_dim)
+    vr_flat = vr_grid.view(num_heads, n_g, n_s, head_dim)
+    _qkv_reg_norm_grid_kernel[(n_g, num_heads)](
+        qkv_reg,
+        qr_sdpa,
+        kr_flat,
+        vr_flat,
+        k_sdpa,
+        v_sdpa,
+        qkv_reg.stride(0),
+        qkv_reg.stride(1),
+        qr_sdpa.stride(0),
+        qr_sdpa.stride(1),
+        qr_sdpa.stride(2),
+        kr_flat.stride(0),
+        kr_flat.stride(1),
+        kr_flat.stride(2),
+        k_sdpa.stride(0),
+        k_sdpa.stride(1),
+        k_sdpa.stride(2),
+        n_box,
+        n_s,
+        eps_q,
+        eps_k,
+        r_pow2=r_pow2,
+        head_dim=head_dim,
+        num_warps=2,
+    )
+    return qr_sdpa, kr_grid, vr_grid, k_sdpa, v_sdpa
+
+
+def _try_fused_reg_box_gather_rope(
+    kp_norm: torch.Tensor,
+    vp: torch.Tensor,
+    flat_box_idx: torch.Tensor,
+    cos_tile_2d: torch.Tensor,
+    sin_tile_2d: torch.Tensor,
+    k_sdpa: torch.Tensor,
+    v_sdpa: torch.Tensor,
+    *,
+    n_g: int,
+    n_box: int,
+) -> bool:
+    """Fill the patch portion of ``k_sdpa`` and ``v_sdpa`` via one fused gather+RoPE kernel."""
+    if (
+        not HAS_TRITON
+        or not kp_norm.is_cuda
+        or kp_norm.dtype not in (torch.float16, torch.bfloat16)
+        or kp_norm.shape[0] != 1
+        or vp.shape[0] != 1
+    ):
+        return False
+    _, num_heads, _, head_dim = vp.shape
+    rot_dim = cos_tile_2d.shape[-1]
+    if head_dim not in (64, 128) or rot_dim <= 0 or rot_dim > head_dim or rot_dim % 2 != 0:
+        return False
+
+    rot_half = rot_dim // 2
+    rot_pow2 = 1 << (rot_half - 1).bit_length()
+    pass_dim = head_dim - rot_dim
+    has_pass = pass_dim > 0
+    pass_pow2 = 1 << (pass_dim - 1).bit_length() if has_pass else 1
+    block_b = 32
+    grid = (triton.cdiv(n_box, block_b), n_g * num_heads)
+    _reg_box_gather_rope_kernel[grid](
+        kp_norm,
+        vp,
+        flat_box_idx,
+        cos_tile_2d,
+        sin_tile_2d,
+        k_sdpa,
+        v_sdpa,
+        kp_norm.stride(1),
+        kp_norm.stride(2),
+        vp.stride(1),
+        vp.stride(2),
+        cos_tile_2d.stride(0),
+        k_sdpa.stride(0),
+        k_sdpa.stride(1),
+        k_sdpa.stride(2),
+        n_box,
+        num_heads,
+        block_b=block_b,
+        head_dim=head_dim,
+        rot_half=rot_half,
+        rot_pow2=rot_pow2,
+        pass_dim=pass_dim,
+        pass_pow2=pass_pow2,
+        has_pass=has_pass,
+        num_warps=4,
+    )
+    return True
+
+
+def _try_fused_scaled_res_rmsnorm(
+    residual: torch.Tensor,
+    branch: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    norm: nn.Module | None,
+    *,
+    out_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """In-place FP32 scaled residual add + fused RMSNorm + cast to ``out_dtype``."""
+    if not HAS_TRITON or not residual.is_cuda or not residual.is_contiguous() or residual.ndim < 2:
+        return None
+    hidden_size = int(residual.shape[-1])
+    if hidden_size <= 0 or hidden_size > 8192:
+        return None
+    if branch is not None and (not branch.is_cuda or not branch.is_contiguous() or branch.shape != residual.shape):
+        return None
+    if scale is not None and (not scale.is_cuda or scale.numel() != hidden_size):
+        return None
+    if norm is not None and (not isinstance(norm, nn.RMSNorm) or tuple(norm.normalized_shape) != (hidden_size,)):
+        return None
+
+    res_2d = residual.reshape(-1, hidden_size)
+    rows = res_2d.shape[0]
+    br_2d = branch.reshape(rows, hidden_size) if branch is not None else res_2d
+    scale_1d = scale.reshape(hidden_size).contiguous() if scale is not None else res_2d
+    has_norm = norm is not None
+    norm_w = getattr(norm, "weight", None) if has_norm else None
+    has_norm_w = norm_w is not None
+    norm_w_1d = norm_w.reshape(hidden_size).contiguous() if has_norm_w else res_2d
+    eps = float(norm.eps if (has_norm and norm.eps is not None) else 1e-6)
+
+    out_nx = torch.empty(residual.shape, device=residual.device, dtype=out_dtype) if has_norm else residual
+    out_2d = out_nx.reshape(rows, hidden_size)
+    block_n = triton.next_power_of_2(hidden_size)
+    num_warps = 8 if block_n >= 2048 else 4
+    _fused_scaled_res_rmsnorm_kernel[(rows,)](
+        res_2d,
+        br_2d,
+        scale_1d,
+        norm_w_1d,
+        out_2d,
+        res_2d.stride(0),
+        br_2d.stride(0),
+        out_2d.stride(0),
+        eps,
+        hidden_size=hidden_size,
+        block_n=block_n,
+        has_branch=branch is not None,
+        has_scale=scale is not None,
+        has_norm=has_norm,
+        has_norm_w=has_norm_w,
+        num_warps=num_warps,
+    )
+    return out_nx if has_norm else residual
 
 
 @win3d_clamped_gridreg_op.register_fake
@@ -912,6 +1280,7 @@ class _UntiledTransformerBlock(nn.Module):
     def _run_attention(
         self,
         hidden: torch.Tensor,
+        nx_in: torch.Tensor | None,
         cos_full: torch.Tensor,
         sin_full: torch.Tensor,
         cos_qreg: torch.Tensor,
@@ -922,6 +1291,8 @@ class _UntiledTransformerBlock(nn.Module):
         sin_qreg_2d: torch.Tensor,
         cos_tile: torch.Tensor,
         sin_tile: torch.Tensor,
+        cos_tile_2d: torch.Tensor,
+        sin_tile_2d: torch.Tensor,
         gy_centers: torch.Tensor,
         gx_centers: torch.Tensor,
         flat_box_idx: torch.Tensor,
@@ -941,7 +1312,7 @@ class _UntiledTransformerBlock(nn.Module):
         blk = self.block
         attn = blk.attn
 
-        nx = blk.norm1(hidden.float()).to(hidden.dtype)
+        nx = nx_in if nx_in is not None else blk.norm1(hidden.float()).to(hidden.dtype)
         qkv = attn.to_qkv(nx).view(batch_size, n_p + n_reg_total, attn.heads, 3 * attn.dim_head)
         del nx
 
@@ -961,9 +1332,79 @@ class _UntiledTransformerBlock(nn.Module):
 
         if fused_prep is not None:
             qp_rot, qp_reg, kp_rot, vp, kp_n = fused_prep
-            # Extract tiny register slice and drop full qkv before attention allocates outputs.
+            n_box = flat_box_idx.shape[0] // n_g
+            reg_prep = _try_fused_reg_prep(
+                qkv,
+                n_p=n_p,
+                gh=gh,
+                gw=gw,
+                n_s=n_s,
+                n_box=n_box,
+                eps_q=float(attn.norm_q.eps),
+                eps_k=float(attn.norm_k.eps),
+            )
+            if reg_prep is not None:
+                del qkv
+                qr_sdpa, kr_grid, vr_grid, k_sdpa, v_sdpa = reg_prep
+                out_bnhd = torch.empty(
+                    (batch_size, n_p + n_reg_total, attn.heads, attn.dim_head),
+                    device=qp_rot.device,
+                    dtype=qp_rot.dtype,
+                )
+                _launch_win3d_clamped_gridreg_into(
+                    qp_rot,
+                    qp_reg,
+                    kp_rot,
+                    vp,
+                    kr_grid,
+                    vr_grid,
+                    gy_centers,
+                    gx_centers,
+                    out_bnhd[:, :n_p],
+                    t_lat=t_lat,
+                    h_lat=h_lat,
+                    w_lat=w_lat,
+                    win_w=win_w,
+                    bilinear=bilinear,
+                )
+                del qp_rot, qp_reg, kp_rot, kr_grid, vr_grid
+
+                box_ok = _try_fused_reg_box_gather_rope(
+                    kp_n,
+                    vp,
+                    flat_box_idx,
+                    cos_tile_2d,
+                    sin_tile_2d,
+                    k_sdpa,
+                    v_sdpa,
+                    n_g=n_g,
+                    n_box=n_box,
+                )
+                if box_ok:
+                    del kp_n, vp
+                    out_g = F.scaled_dot_product_attention(qr_sdpa, k_sdpa, v_sdpa)
+                    del qr_sdpa, k_sdpa, v_sdpa
+                else:
+                    kp_box = _apply_rope_inline(
+                        kp_n[:, flat_box_idx].view(n_g, n_box, attn.heads, attn.dim_head),
+                        cos_tile,
+                        sin_tile,
+                    ).transpose(1, 2)
+                    vp_box = vp[0, :, flat_box_idx].view(attn.heads, n_g, n_box, attn.dim_head).transpose(0, 1)
+                    del kp_n, vp
+                    k_sdpa[:, :, :n_box].copy_(kp_box)
+                    v_sdpa[:, :, :n_box].copy_(vp_box)
+                    del kp_box, vp_box
+                    out_g = F.scaled_dot_product_attention(qr_sdpa, k_sdpa, v_sdpa)
+                    del qr_sdpa, k_sdpa, v_sdpa
+                out_bnhd[:, n_p:].copy_(
+                    out_g.transpose(1, 2).reshape(batch_size, n_reg_total, attn.heads, attn.dim_head)
+                )
+                del out_g
+                return attn.to_out(out_bnhd.reshape(batch_size, n_p + n_reg_total, -1))
+
+            # Fallback if reg_prep contract does not match.
             reg_qkv = qkv[:, n_p:].contiguous()
-            vp_all_p = qkv[:, :n_p, :, 2 * attn.dim_head :].contiguous()
             del qkv
             qr_raw, kr_raw, vr_all = torch.chunk(reg_qkv, 3, dim=-1)
             qr_n = attn.norm_q(qr_raw.float()).to(qr_raw.dtype)
@@ -998,17 +1439,16 @@ class _UntiledTransformerBlock(nn.Module):
                 win_w=win_w,
                 bilinear=bilinear,
             )
-            del qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid
+            del qp_rot, qp_reg, kp_rot, kr_grid, vr_grid
 
-            n_box = flat_box_idx.shape[0] // n_g
             kp_box = _apply_rope_inline(
                 kp_n[:, flat_box_idx].view(batch_size * n_g, n_box, attn.heads, attn.dim_head),
                 cos_tile,
                 sin_tile,
             )
             del kp_n
-            vp_box = vp_all_p[:, flat_box_idx].view(batch_size * n_g, n_box, attn.heads, attn.dim_head)
-            del vp_all_p
+            vp_box = vp[0, :, flat_box_idx].view(attn.heads, n_g, n_box, attn.dim_head).permute(1, 2, 0, 3)
+            del vp
             qr_g = qr_n.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
             kr_g = kr_n.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
             vr_g = vr_all.view(batch_size * n_g, n_s, attn.heads, attn.dim_head)
@@ -1079,9 +1519,9 @@ class _UntiledTransformerBlock(nn.Module):
         out = torch.cat([out_p, out_s], dim=2)
         return attn.to_out(out.transpose(1, 2).reshape(batch_size, n_p + n_reg_total, -1))
 
-    def _run_ffn(self, hidden: torch.Tensor) -> torch.Tensor:
+    def _run_ffn(self, hidden: torch.Tensor, nx_in: torch.Tensor | None = None) -> torch.Tensor:
         blk = self.block
-        nx = blk.norm2(hidden.float()).to(hidden.dtype)
+        nx = nx_in if nx_in is not None else blk.norm2(hidden.float()).to(hidden.dtype)
         if self._silu_and_mul is not None and not torch.compiler.is_compiling():
             w1_out = blk.ff.w1(nx)
             del nx
@@ -1106,6 +1546,8 @@ class _UntiledTransformerBlock(nn.Module):
         sin_qreg_2d: torch.Tensor,
         cos_tile: torch.Tensor,
         sin_tile: torch.Tensor,
+        cos_tile_2d: torch.Tensor,
+        sin_tile_2d: torch.Tensor,
         gy_centers: torch.Tensor,
         gx_centers: torch.Tensor,
         flat_box_idx: torch.Tensor,
@@ -1118,10 +1560,14 @@ class _UntiledTransformerBlock(nn.Module):
         n_s: int,
         win_w: int,
         bilinear: bool,
-    ) -> torch.Tensor:
+        nx_in: torch.Tensor | None = None,
+        next_norm: nn.Module | None = None,
+        compute_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         blk = self.block
         a_out = self._run_attention(
             hidden,
+            nx_in,
             cos_full,
             sin_full,
             cos_qreg,
@@ -1132,6 +1578,8 @@ class _UntiledTransformerBlock(nn.Module):
             sin_qreg_2d,
             cos_tile,
             sin_tile,
+            cos_tile_2d,
+            sin_tile_2d,
             gy_centers,
             gx_centers,
             flat_box_idx,
@@ -1145,37 +1593,57 @@ class _UntiledTransformerBlock(nn.Module):
             win_w,
             bilinear,
         )
+        del nx_in
         use_scale = bool(getattr(blk, "use_scale", False))
         compiling = torch.compiler.is_compiling()
         scale1 = getattr(blk, "scale1", None) if use_scale else None
-        if scale1 is not None:
-            updated = None if compiling else try_scaled_residual_exact(hidden, a_out, scale1)
-            if updated is not None:
-                hidden = updated
+        out_dt = compute_dtype if compute_dtype is not None else a_out.dtype
+
+        nx2 = None
+        if not compiling:
+            nx2 = _try_fused_scaled_res_rmsnorm(hidden, a_out, scale1, blk.norm2, out_dtype=out_dt)
+        if nx2 is None:
+            if scale1 is not None:
+                updated = None if compiling else try_scaled_residual_exact(hidden, a_out, scale1)
+                if updated is not None:
+                    hidden = updated
+                elif compiling:
+                    hidden = hidden + a_out * scale1
+                else:
+                    hidden.add_(a_out * scale1)
             elif compiling:
-                hidden = hidden + a_out * scale1
+                hidden = hidden + a_out
             else:
-                hidden.add_(a_out * scale1)
-        elif compiling:
-            hidden = hidden + a_out
-        else:
-            hidden.add_(a_out)
+                hidden.add_(a_out)
         del a_out
 
-        f_out = self._run_ffn(hidden)
+        f_out = self._run_ffn(hidden, nx2)
+        del nx2
         scale2 = getattr(blk, "scale2", None) if use_scale else None
+        if not compiling:
+            next_nx = _try_fused_scaled_res_rmsnorm(
+                hidden,
+                f_out,
+                scale2,
+                next_norm,
+                out_dtype=out_dt,
+            )
+            if next_nx is not None:
+                del f_out
+                return hidden, (next_nx if next_norm is not None else None)
+
         if scale2 is not None:
             updated = None if compiling else try_scaled_residual_exact(hidden, f_out, scale2)
             if updated is not None:
-                return updated
+                return updated, None
             if compiling:
-                return hidden + f_out * scale2
+                return hidden + f_out * scale2, None
             hidden.add_(f_out * scale2)
-            return hidden
+            return hidden, None
         if compiling:
-            return hidden + f_out
+            return hidden + f_out, None
         hidden.add_(f_out)
-        return hidden
+        return hidden, None
 
 
 def _validate_vit3d_decoder_contract(klvae: nn.Module) -> bool:
@@ -1324,6 +1792,8 @@ class _UntiledWindowRunner:
             "sin_qreg_2d": sin_qreg.reshape(n_p, -1).contiguous(),
             "cos_tile": cos_tile,
             "sin_tile": sin_tile,
+            "cos_tile_2d": cos_tile.reshape(t_lat * tile_h * tile_w, -1).contiguous(),
+            "sin_tile_2d": sin_tile.reshape(t_lat * tile_h * tile_w, -1).contiguous(),
             "flat_box_idx": flat_box_idx,
         }
         # Bound cache size so dynamic resolutions never leak device memory.
@@ -1355,8 +1825,22 @@ class _UntiledWindowRunner:
         reg_one = torch.cat([reg_tokens, torch.zeros_like(hidden_p[:, 0:1, :])], dim=1)
         hidden = torch.cat([hidden_p, reg_one.repeat(1, n_g, 1)], dim=1)
 
-        for blk in self._blocks:
-            hidden = blk(
+        compute_dtype = (
+            torch.get_autocast_dtype(hidden.device.type)
+            if torch.is_autocast_enabled(hidden.device.type)
+            else self._blocks[0].block.attn.to_qkv.weight.dtype
+        )
+        nx_in = (
+            _try_fused_scaled_res_rmsnorm(hidden, None, None, self._blocks[0].block.norm1, out_dtype=compute_dtype)
+            if not self.config.compile_blocks
+            else None
+        )
+        n_blocks = len(self._blocks)
+        for idx, blk in enumerate(self._blocks):
+            next_norm = (
+                self._blocks[idx + 1].block.norm1 if (idx + 1 < n_blocks and not self.config.compile_blocks) else None
+            )
+            hidden, nx_in = blk(
                 hidden,
                 geom["cos_full"],
                 geom["sin_full"],
@@ -1368,6 +1852,8 @@ class _UntiledWindowRunner:
                 geom["sin_qreg_2d"],
                 geom["cos_tile"],
                 geom["sin_tile"],
+                geom["cos_tile_2d"],
+                geom["sin_tile_2d"],
                 geom["gy_centers"],
                 geom["gx_centers"],
                 geom["flat_box_idx"],
@@ -1380,6 +1866,9 @@ class _UntiledWindowRunner:
                 n_s,
                 self.config.window_size,
                 self.config.bilinear,
+                nx_in=nx_in,
+                next_norm=next_norm,
+                compute_dtype=compute_dtype,
             )
 
         hidden = dec.norm_out(hidden.float()).to(hidden.dtype)
