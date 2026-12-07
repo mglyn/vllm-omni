@@ -842,7 +842,7 @@ class _UntiledWindowRunner:
 
         # Pack [B, C, T, H, W] -> [B, T*H*W, C] identically to _pack_tensors_3d(..., 1, 1).
         hidden_p = x.permute(0, 2, 3, 4, 1).reshape(batch_size, t_lat * h_lat * w_lat, channels)
-        with current_omni_platform.create_autocast_context(device_type=x.device.type, enabled=False):
+        with torch.autocast(device_type=x.device.type, enabled=False):
             hidden_p = _linear_with_weight_dtype(dec.x_embedder, hidden_p)
         n_p = hidden_p.shape[1]
 
@@ -878,7 +878,7 @@ class _UntiledWindowRunner:
             )
 
         hidden = dec.norm_out(hidden.float()).to(hidden.dtype)
-        with current_omni_platform.create_autocast_context(device_type=x.device.type, enabled=False):
+        with torch.autocast(device_type=x.device.type, enabled=False):
             out = _linear_with_weight_dtype(dec.proj_out, hidden)[:, :n_p, :]
 
         # Unpack [B, T*H*W, out_ch*pst*ps*ps] -> [B, out_ch, T*pst, H*ps, W*ps].
