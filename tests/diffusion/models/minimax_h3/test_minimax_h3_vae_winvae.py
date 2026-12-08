@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CPU unit tests for MiniMax-H3 opt-in window-register VAE decoder."""
+"""CPU unit tests for MiniMax-H3 opt-in WinVAE decoder."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm_omni.diffusion.models.minimax_h3.ops.vae import win3d_attention
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
+from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_winvae_config
+from vllm_omni.diffusion.models.minimax_h3.winvae import attention as winvae_attention
+from vllm_omni.diffusion.models.minimax_h3.winvae.attention import (
     PYTORCH_FALLBACK_BACKEND,
     Win3DAttentionBackend,
     _win3d_clamped_gridreg_tiled_fallback,
@@ -20,21 +21,20 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.win3d_attention import (
     resolve_win3d_attention_backend,
     win3d_clamped_gridreg_attn_into,
 )
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register import (
-    WindowRegisterConfig,
+from vllm_omni.diffusion.models.minimax_h3.winvae.deblock import deblock_patch_edges_2d
+from vllm_omni.diffusion.models.minimax_h3.winvae.decoder import (
+    WinVAEConfig,
     _validate_vit3d_decoder_contract,
-    _WindowRegisterRunner,
+    _WinVAERunner,
     build_grid_anchors,
     compute_split_halo_grid_2d,
     compute_split_halo_slices,
-    deblock_patch_edges_2d,
-    install_h3_vae_window_register,
+    install_h3_winvae,
     merge_split_halo_grid_2d,
     merge_split_halo_strips,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
 )
-from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_window_register_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -118,54 +118,65 @@ def test_build_grid_anchors_coverage_and_bounds():
 
 
 def test_config_validation_and_resolution(monkeypatch):
-    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", raising=False)
-    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", raising=False)
-    monkeypatch.delenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_GRID_STRIDE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_HALO_LAT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_DEBLOCK_16PX", raising=False)
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: None,
     )
-    assert _resolve_window_register_config() is None
+    assert _resolve_winvae_config() is None
 
-    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER", "1")
-    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE", "8")
-    monkeypatch.setenv("VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT", "6")
-    cfg = _resolve_window_register_config()
-    assert cfg == WindowRegisterConfig(grid_stride=8, halo_lat=6)
+    monkeypatch.setenv("VLLM_OMNI_H3_WINVAE", "1")
+    monkeypatch.setenv("VLLM_OMNI_H3_WINVAE_GRID_STRIDE", "8")
+    monkeypatch.setenv("VLLM_OMNI_H3_WINVAE_HALO_LAT", "6")
+    monkeypatch.setenv("VLLM_OMNI_H3_WINVAE_DEBLOCK_16PX", "0")
+    cfg = _resolve_winvae_config()
+    assert cfg == WinVAEConfig(grid_stride=8, halo_lat=6, deblock_16px=False)
 
     # additional_config takes precedence and rejects non-bool / non-int values.
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
-        lambda: SimpleNamespace(additional_config={"video_vae_window_register": False}),
+        lambda: SimpleNamespace(additional_config={"video_vae_winvae": False}),
     )
-    assert _resolve_window_register_config() is None
+    assert _resolve_winvae_config() is None
 
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
         lambda: SimpleNamespace(
-            additional_config={"video_vae_window_register": True, "video_vae_window_register_halo_lat": 8}
+            additional_config={
+                "video_vae_winvae": True,
+                "video_vae_winvae_halo_lat": 8,
+                "video_vae_winvae_deblock_16px": True,
+            }
         ),
     )
-    assert _resolve_window_register_config() == WindowRegisterConfig(grid_stride=8, halo_lat=8)
+    assert _resolve_winvae_config() == WinVAEConfig(grid_stride=8, halo_lat=8, deblock_16px=True)
 
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
-        lambda: SimpleNamespace(additional_config={"video_vae_window_register": "yes"}),
+        lambda: SimpleNamespace(additional_config={"video_vae_winvae": "yes"}),
     )
     with pytest.raises(ValueError, match="must be a boolean"):
-        _resolve_window_register_config()
+        _resolve_winvae_config()
 
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
-        lambda: SimpleNamespace(
-            additional_config={"video_vae_window_register": True, "video_vae_window_register_halo_lat": True}
-        ),
+        lambda: SimpleNamespace(additional_config={"video_vae_winvae": True, "video_vae_winvae_halo_lat": True}),
     )
     with pytest.raises(ValueError, match="must be an int"):
-        _resolve_window_register_config()
+        _resolve_winvae_config()
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.vae.get_current_diffusion_config_or_none",
+        lambda: SimpleNamespace(additional_config={"video_vae_winvae": True, "video_vae_winvae_deblock_16px": "yes"}),
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _resolve_winvae_config()
 
     with pytest.raises(ValueError, match="even integer"):
-        WindowRegisterConfig(halo_lat=3)
+        WinVAEConfig(halo_lat=3)
 
 
 def test_contract_validation_and_cpu_installer_rejection():
@@ -175,13 +186,13 @@ def test_contract_validation_and_cpu_installer_rejection():
     assert not _validate_vit3d_decoder_contract(_DummyKLVAE(t_causal=True))
     assert not _validate_vit3d_decoder_contract(_DummyKLVAE(dim_head=32))
     # CPU target must decline installation cleanly.
-    assert install_h3_vae_window_register(valid, device=torch.device("cpu")) is False
-    assert not getattr(valid, "_omni_h3_vae_window_register_installed", False)
+    assert install_h3_winvae(valid, device=torch.device("cpu")) is False
+    assert not getattr(valid, "_omni_h3_winvae_installed", False)
 
 
 def test_runner_falls_back_on_small_or_cpu_latents():
     klvae = _DummyKLVAE().eval()
-    runner = _WindowRegisterRunner(klvae, klvae.tiled_decode, WindowRegisterConfig(), compile_blocks=False)
+    runner = _WinVAERunner(klvae, klvae.tiled_decode, WinVAEConfig(), compile_blocks=False)
     z_small = torch.randn(1, 4, 2, 16, 16)
     out = runner.decode(z_small)
     assert klvae.reference_calls == 1
@@ -199,10 +210,10 @@ def test_exact_anchor_rope_identity(h_lat: int, w_lat: int):
         return orig_pos_embed(ids)
 
     klvae.decoder.pos_embed = _recording_pos_embed
-    runner = _WindowRegisterRunner(
+    runner = _WinVAERunner(
         klvae,
         klvae.tiled_decode,
-        WindowRegisterConfig(grid_stride=12, window_size=16),
+        WinVAEConfig(grid_stride=12, window_size=16),
         compile_blocks=False,
     )
     geom = runner._get_geometry(t_lat=2, h_lat=h_lat, w_lat=w_lat, device=torch.device("cpu"))
@@ -368,10 +379,10 @@ def test_split_halo_grid_2d_fallback_and_8rank_runner_decode(monkeypatch):
         return a * (1.0 - w) + b * w
 
     klvae.blend = _blend
-    runner = _WindowRegisterRunner(klvae, klvae.tiled_decode, WindowRegisterConfig(halo_lat=4), compile_blocks=False)
+    runner = _WinVAERunner(klvae, klvae.tiled_decode, WinVAEConfig(halo_lat=4), compile_blocks=False)
 
     monkeypatch.setattr(
-        "vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register.has_accelerated_win3d_attention_backend",
+        "vllm_omni.diffusion.models.minimax_h3.winvae.decoder.has_accelerated_win3d_attention_backend",
         lambda _dev: True,
     )
 
@@ -504,7 +515,7 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
         is_accelerated=True,
     )
     monkeypatch.setattr(
-        win3d_attention,
+        winvae_attention,
         "WIN3D_ATTENTION_BACKENDS",
         (declining_backend, PYTORCH_FALLBACK_BACKEND),
     )
@@ -540,7 +551,7 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
         is_accelerated=True,
     )
     monkeypatch.setattr(
-        win3d_attention,
+        winvae_attention,
         "WIN3D_ATTENTION_BACKENDS",
         (custom_backend, PYTORCH_FALLBACK_BACKEND),
     )

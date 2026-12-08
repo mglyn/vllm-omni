@@ -59,42 +59,6 @@ operator-set entry with conservative fallback behavior. Please include:
 - warmed latency measurements for both complete decode and individual operations;
 - tests proving that unsupported targets and contracts still use the reference path.
 
-Bitwise equality is the current numerical contract for the default path. If a
-platform cannot meet it, please discuss the proposed quality contract and
-validation criteria before changing the default path.
-
-## Opt-in window-register video decoder
-
-`ops/vae/window_register.py` provides an opt-in window-register decoding
-path for the native non-causal `ViT3DDecoder` (enabled via
-`additional_config.video_vae_window_register=True` or
-`VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1`). It replaces overlapping 256px tiling
-with a single overlap-free pass combining stride-matched FP32 spatial RoPE,
-clamped 16x16 local spatial windows, Exact-RoPE spatially-anchored grid registers
-(default `grid_stride=12`, C^1 smoothstep 4-anchor `log(w)` softmax inside the fused
-online-softmax attention kernel, eliminating both anchor-midpoint seams and
-moving-object jelly artifacts), and a per-frame pure-spatial 16px patch-edge
-coherent deblocking pass (`deblock_16px=True`) that removes subtle sliding-window
-patch-boundary sawtooth on smooth gradients without temporal coupling or texture blur.
-
-The 3D clamped-window attention operator is isolated in `ops/vae/win3d_attention.py`
-behind a flat priority-ordered registry (`WIN3D_ATTENTION_BACKENDS`) mirroring
-`ops/vae/dispatch.py`:
-
-- Hardware-specific backends (currently `cuda_sm80_triton` for A100 SM80) and a
-  conservative cross-GPU Triton fallback (`triton_generic`) sit ahead of an
-  always-available, memory-safe pure-PyTorch fallback (`PYTORCH_FALLBACK_BACKEND`).
-- Adding a new accelerator backend (e.g., tuned SM89/SM90/SM100/SM120 Triton/CUTLASS,
-  ROCm/HIP, or Ascend NPU) only requires adding one `Win3DAttentionBackend` entry to
-  `WIN3D_ATTENTION_BACKENDS` without modifying `window_register.py`.
-
-Under multi-GPU `parallel_tiling`, `window_register.py` partitions each latent frame
-across an aspect-aware 2D spatial grid (`P_h x P_w = sp_size`, e.g., `1x2`/`2x1` on 2 GPUs,
-`2x2` on 4 GPUs, `2x4`/`4x2` on 8 GPUs) with a narrow seam halo (default `halo_lat=4`, 64px),
-requiring zero inter-layer communication across all 36 blocks and a single `all_gather`
-followed by 2D linear feather blending.
-
-Because window-register decoding changes the receptive field from
-overlapping 256px tiles to a single overlap-free pass, it follows a near-lossless
-quality contract (~37–41 dB PSNR / 0.975–0.987 SSIM against tiled reference on
-real 720p/1080p clips) and remains strictly opt-in.
+Bitwise equality is the current numerical contract. If a platform cannot meet
+it, please discuss the proposed quality contract and validation criteria before
+changing the default path.

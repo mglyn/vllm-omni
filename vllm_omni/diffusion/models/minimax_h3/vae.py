@@ -35,10 +35,11 @@ from vllm_omni.diffusion.offloader.module_residency import (
 from vllm_omni.platforms import current_omni_platform
 
 from .chunked_decode import decode_h3_chunks
-from .ops import WindowRegisterConfig, install_h3_vae_optimizations, install_h3_vae_window_register
+from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
+from .winvae import WinVAEConfig, install_h3_winvae
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -49,10 +50,11 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
-# Opt-in shift-equivariant window-register video decoder acceleration.
-_VAE_WINDOW_REGISTER_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER"
-_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER_GRID_STRIDE"
-_VAE_WINDOW_REGISTER_HALO_LAT_ENV = "VLLM_OMNI_H3_VAE_WINDOW_REGISTER_HALO_LAT"
+# Opt-in WinVAE shift-equivariant sliding-window + grid-register video decoder.
+_VAE_WINVAE_ENV = "VLLM_OMNI_H3_WINVAE"
+_VAE_WINVAE_GRID_STRIDE_ENV = "VLLM_OMNI_H3_WINVAE_GRID_STRIDE"
+_VAE_WINVAE_HALO_LAT_ENV = "VLLM_OMNI_H3_WINVAE_HALO_LAT"
+_VAE_WINVAE_DEBLOCK_16PX_ENV = "VLLM_OMNI_H3_WINVAE_DEBLOCK_16PX"
 
 
 logger = init_logger(__name__)
@@ -91,46 +93,54 @@ def _legacy_encode_prep_enabled() -> bool:
     return value.strip().lower() not in ("", "0", "false", "off")
 
 
-def _resolve_window_register_config() -> WindowRegisterConfig | None:
-    """Resolve opt-in window-register decoder settings from config or env."""
+def _resolve_winvae_config() -> WinVAEConfig | None:
+    """Resolve opt-in WinVAE decoder settings from config or env."""
     diff_cfg = get_current_diffusion_config_or_none()
     additional = diff_cfg.additional_config if diff_cfg is not None else None
     additional = additional or {}
 
-    if "video_vae_window_register" in additional:
-        enabled = additional["video_vae_window_register"]
+    if "video_vae_winvae" in additional:
+        enabled = additional["video_vae_winvae"]
         if not isinstance(enabled, bool):
-            raise ValueError("MiniMax H3 additional_config.video_vae_window_register must be a boolean")
+            raise ValueError("MiniMax H3 additional_config.video_vae_winvae must be a boolean")
     else:
-        raw_env = os.environ.get(_VAE_WINDOW_REGISTER_ENV, "0").strip().lower()
+        raw_env = os.environ.get(_VAE_WINVAE_ENV, "0").strip().lower()
         enabled = raw_env in ("1", "true", "yes", "on")
 
     if not enabled:
         return None
 
-    if "video_vae_window_register_grid_stride" in additional:
-        grid_stride = additional["video_vae_window_register_grid_stride"]
+    if "video_vae_winvae_grid_stride" in additional:
+        grid_stride = additional["video_vae_winvae_grid_stride"]
         if isinstance(grid_stride, bool) or not isinstance(grid_stride, int):
-            raise ValueError("MiniMax H3 additional_config.video_vae_window_register_grid_stride must be an int")
+            raise ValueError("MiniMax H3 additional_config.video_vae_winvae_grid_stride must be an int")
     else:
-        raw_stride = os.environ.get(_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV, "12").strip()
+        raw_stride = os.environ.get(_VAE_WINVAE_GRID_STRIDE_ENV, "12").strip()
         try:
             grid_stride = int(raw_stride)
         except ValueError as exc:
-            raise ValueError(f"{_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV} must be an integer, got {raw_stride!r}") from exc
+            raise ValueError(f"{_VAE_WINVAE_GRID_STRIDE_ENV} must be an integer, got {raw_stride!r}") from exc
 
-    if "video_vae_window_register_halo_lat" in additional:
-        halo_lat = additional["video_vae_window_register_halo_lat"]
+    if "video_vae_winvae_halo_lat" in additional:
+        halo_lat = additional["video_vae_winvae_halo_lat"]
         if isinstance(halo_lat, bool) or not isinstance(halo_lat, int):
-            raise ValueError("MiniMax H3 additional_config.video_vae_window_register_halo_lat must be an int")
+            raise ValueError("MiniMax H3 additional_config.video_vae_winvae_halo_lat must be an int")
     else:
-        raw_halo = os.environ.get(_VAE_WINDOW_REGISTER_HALO_LAT_ENV, "4").strip()
+        raw_halo = os.environ.get(_VAE_WINVAE_HALO_LAT_ENV, "4").strip()
         try:
             halo_lat = int(raw_halo)
         except ValueError as exc:
-            raise ValueError(f"{_VAE_WINDOW_REGISTER_HALO_LAT_ENV} must be an integer, got {raw_halo!r}") from exc
+            raise ValueError(f"{_VAE_WINVAE_HALO_LAT_ENV} must be an integer, got {raw_halo!r}") from exc
 
-    return WindowRegisterConfig(grid_stride=grid_stride, halo_lat=halo_lat)
+    if "video_vae_winvae_deblock_16px" in additional:
+        deblock_16px = additional["video_vae_winvae_deblock_16px"]
+        if not isinstance(deblock_16px, bool):
+            raise ValueError("MiniMax H3 additional_config.video_vae_winvae_deblock_16px must be a boolean")
+    else:
+        raw_deblock = os.environ.get(_VAE_WINVAE_DEBLOCK_16PX_ENV, "1").strip().lower()
+        deblock_16px = raw_deblock not in ("", "0", "false", "no", "off")
+
+    return WinVAEConfig(grid_stride=grid_stride, halo_lat=halo_lat, deblock_16px=deblock_16px)
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -489,12 +499,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
-        window_register_cfg = None if self.encode_only else _resolve_window_register_config()
-        if window_register_cfg is not None and decoder is not None and decoder_path is None and decoder_quant is None:
-            install_h3_vae_window_register(
+        winvae_cfg = None if self.encode_only else _resolve_winvae_config()
+        if (
+            winvae_cfg is not None
+            and decoder is not None
+            and decoder_path is None
+            and decoder_quant is None
+            and lightvae_decoder_path is None
+        ):
+            install_h3_winvae(
                 self.remote.model,
                 device=device,
-                config=window_register_cfg,
+                config=winvae_cfg,
                 allow_compile=allow_decoder_compile,
             )
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)

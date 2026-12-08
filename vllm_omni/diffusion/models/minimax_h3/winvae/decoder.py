@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in shift-equivariant window-register decoder for MiniMax-H3 Video VAE.
+"""Opt-in WinVAE shift-equivariant sliding-window + grid-register decoder for MiniMax-H3 Video VAE.
 
 MiniMax-H3's 36-layer 2.42B ViT3DDecoder is trained on 256x256 (16x16 latent) tiles
 with length-normalized [-1, 1] 3D RoPE and 5 suffix tokens (4 register + 1 zero cls)
@@ -28,8 +28,8 @@ overlapping tile compute while preserving near-lossless visual fidelity:
 
 Because window-register decoding is near-lossless (~37-43 dB PSNR vs tiled)
 rather than bitwise-identical to overlapping 256px tiling, it is strictly opt-in via
-``additional_config.video_vae_window_register=True`` or
-``VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1``.
+``additional_config.video_vae_winvae=True`` or
+``VLLM_OMNI_H3_WINVAE=1``.
 """
 
 from __future__ import annotations
@@ -48,14 +48,15 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 
-from .scaled_residual import try_scaled_residual_exact
-from .win3d_attention import (
+from ..ops.vae.scaled_residual import try_scaled_residual_exact
+from .attention import (
     has_accelerated_win3d_attention_backend,
     resolve_win3d_attention_backend,
     win3d_clamped_gridreg_attn_into,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
 )
+from .deblock import _resolve_channel_scale_255, deblock_patch_edges_2d
 
 logger = init_logger(__name__)
 
@@ -65,7 +66,7 @@ _SUPPORTED_MAX_REGISTERS = 16
 
 
 @dataclass(frozen=True)
-class WindowRegisterConfig:
+class WinVAEConfig:
     """Configuration for opt-in shift-equivariant window-register MiniMax-H3 video VAE decode."""
 
     window_size: int = 16
@@ -859,7 +860,7 @@ def _apply_rope_inline(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
     return x * cos_t + torch.cat((-x2, x1), dim=-1) * sin_t
 
 
-class _WindowRegisterTransformerBlock(nn.Module):
+class _WinVAETransformerBlock(nn.Module):
     """Eager-optimized and compile-friendly wrapper around one remote H3 ViT3DDecoder block."""
 
     def __init__(self, block: nn.Module) -> None:
@@ -1309,135 +1310,14 @@ def _linear_with_weight_dtype(linear: nn.Linear, tensor: torch.Tensor) -> torch.
     return out.to(tensor.dtype) if out.dtype != tensor.dtype else out
 
 
-def _deblock_patch_edges_1d(
-    img_fp32: torch.Tensor,
-    patch_size: int,
-    radius: int,
-    strength: float,
-    scale_t: torch.Tensor,
-    inv_tau_rough_sq: float,
-    inv_tau_sdiff_sq: float,
-    inv_tau_step_sq: float,
-) -> torch.Tensor:
-    """Vectorized 1D per-frame patch-boundary sawtooth-inverse compensation along the last axis."""
-    batch_size, channels, t_frames, height, width = img_fp32.shape
-    if patch_size < 6 or width < 2 * patch_size or width % patch_size != 0:
-        return img_fp32
-
-    n_w = width // patch_size
-    grid = img_fp32.reshape(batch_size, channels, t_frames, height, n_w, patch_size)
-
-    p0 = grid[..., :-1, patch_size - 1]
-    p1 = grid[..., :-1, patch_size - 2]
-    p2 = grid[..., :-1, patch_size - 3]
-    q0 = grid[..., 1:, 0]
-    q1 = grid[..., 1:, 1]
-    q2 = grid[..., 1:, 2]
-
-    g_l = p0 - p1
-    g_r = q1 - q0
-    delta = (q0 - p0) - 0.5 * (g_l + g_r)
-
-    d_mag = (delta * scale_t).abs().amax(dim=1, keepdim=True)
-    rough = (((p0 - 2.0 * p1 + p2).abs() + (q2 - 2.0 * q1 + q0).abs()) * scale_t).amax(dim=1, keepdim=True)
-    sdiff = ((g_l - g_r) * scale_t).abs().amax(dim=1, keepdim=True)
-    w_smooth = torch.exp(
-        -(rough * rough * inv_tau_rough_sq + sdiff * sdiff * inv_tau_sdiff_sq + d_mag * d_mag * inv_tau_step_sq)
-    )
-
-    n_seg = height // patch_size
-    if n_seg > 0:
-        h_lim = n_seg * patch_size
-        ws = w_smooth[:, :, :, :h_lim, :].reshape(batch_size, 1, t_frames, n_seg, patch_size, n_w - 1)
-        ds = delta[:, :, :, :h_lim, :].reshape(batch_size, channels, t_frames, n_seg, patch_size, n_w - 1)
-        seg_w = ws.sum(dim=4, keepdim=True) + 1e-6
-        seg_mean = (ws * ds).sum(dim=4, keepdim=True) / seg_w
-        conf = (seg_w * 0.25).clamp(0.0, 1.0)
-        d_eff_seg = (conf * (0.65 * seg_mean + 0.35 * ds) + (1.0 - conf) * ds).reshape(
-            batch_size, channels, t_frames, h_lim, n_w - 1
-        )
-        d_eff = d_eff_seg if h_lim == height else torch.cat([d_eff_seg, delta[:, :, :, h_lim:, :]], dim=3)
-    else:
-        d_eff = delta
-
-    corr = (0.5 * strength) * w_smooth * d_eff
-    ramp_l = torch.linspace(1.0 / radius, 1.0, radius, device=img_fp32.device, dtype=torch.float32)
-    ramp_r = torch.linspace(1.0, 1.0 / radius, radius, device=img_fp32.device, dtype=torch.float32)
-
-    out_grid = grid.clone()
-    out_grid[..., :-1, patch_size - radius : patch_size].add_(corr.unsqueeze(-1) * ramp_l)
-    out_grid[..., 1:, :radius].sub_(corr.unsqueeze(-1) * ramp_r)
-    return out_grid.reshape(batch_size, channels, t_frames, height, width)
-
-
-def deblock_patch_edges_2d(
-    video: torch.Tensor,
-    *,
-    patch_size: int = 16,
-    radius: int = 8,
-    strength: float = 0.92,
-    tau_rough: float = 22.0,
-    tau_sdiff: float = 18.0,
-    tau_step: float = 22.0,
-    channel_scale_255: tuple[float, ...] | None = None,
-) -> torch.Tensor:
-    """Pure-spatial, per-frame 2D patch-boundary sawtooth-inverse deblocking on ``[B, C, T, H, W]``.
-
-    Estimates extrapolated DC steps across ``patch_size`` boundaries, pools estimates coherently
-    within ``patch_size``-pixel edge segments weighted by a C^inf smoothness gate (preserving
-    sharp edges, hair, text, and micro-textures), and applies a linear counter-ramp over
-    ``radius`` pixels on each side. Performs zero temporal mixing across frames.
-    """
-    if video.ndim != 5 or strength <= 0.0 or patch_size < 6:
-        return video
-    eff_radius = min(max(1, int(radius)), patch_size // 2)
-    orig_dtype = video.dtype
-    channels = int(video.shape[1])
-    if channel_scale_255 is not None and len(channel_scale_255) == channels:
-        scale_t = torch.tensor(channel_scale_255, device=video.device, dtype=torch.float32).view(1, channels, 1, 1, 1)
-    else:
-        scale_t = torch.ones((1, channels, 1, 1, 1), device=video.device, dtype=torch.float32)
-
-    inv_tau_rough_sq = 1.0 / (tau_rough * tau_rough)
-    inv_tau_sdiff_sq = 1.0 / (tau_sdiff * tau_sdiff)
-    inv_tau_step_sq = 1.0 / (tau_step * tau_step)
-
-    x = video.float().contiguous()
-    x = _deblock_patch_edges_1d(
-        x, patch_size, eff_radius, strength, scale_t, inv_tau_rough_sq, inv_tau_sdiff_sq, inv_tau_step_sq
-    )
-    x = _deblock_patch_edges_1d(
-        x.transpose(-2, -1).contiguous(),
-        patch_size,
-        eff_radius,
-        strength,
-        scale_t,
-        inv_tau_rough_sq,
-        inv_tau_sdiff_sq,
-        inv_tau_step_sq,
-    ).transpose(-2, -1)
-    return x.contiguous().to(orig_dtype)
-
-
-def _resolve_channel_scale_255(klvae: nn.Module, channels: int) -> tuple[float, ...]:
-    """Map normalized decoder output channels to [0, 255] RGB units for scale-exact gating."""
-    transform_rev = getattr(getattr(klvae, "processor", None), "transform_rev", None)
-    if transform_rev is None:
-        transform_rev = getattr(klvae, "transform_rev", None)
-    inv_std = getattr(transform_rev, "std", None)
-    if inv_std is not None and len(inv_std) == channels and all(float(s) > 0.0 for s in inv_std):
-        return tuple(255.0 / float(s) for s in inv_std)
-    return tuple(127.5 for _ in range(channels))
-
-
-class _WindowRegisterRunner:
+class _WinVAERunner:
     """State holder and cached geometry table for window-register MiniMax-H3 video VAE decode."""
 
     def __init__(
         self,
         klvae: nn.Module,
         reference_tiled_decode: Any,
-        config: WindowRegisterConfig,
+        config: WinVAEConfig,
         *,
         compile_blocks: bool,
     ) -> None:
@@ -1446,7 +1326,7 @@ class _WindowRegisterRunner:
         self.config = config
         self._blocks: list[nn.Module] = []
         for blk in klvae.decoder.transformer_blocks:
-            wrapped: nn.Module = _WindowRegisterTransformerBlock(blk)
+            wrapped: nn.Module = _WinVAETransformerBlock(blk)
             if compile_blocks and hasattr(torch, "compile"):
                 wrapped = torch.compile(wrapped, dynamic=True)
             self._blocks.append(wrapped)
@@ -1678,28 +1558,28 @@ class _WindowRegisterRunner:
         return merge_split_halo_grid_2d(gathered, h_slices, w_slices, int(self.klvae.vae_ratio), self.klvae.blend)
 
 
-def install_h3_vae_window_register(
+def install_h3_winvae(
     klvae: nn.Module,
     *,
     device: torch.device,
-    config: WindowRegisterConfig | None = None,
+    config: WinVAEConfig | None = None,
     allow_compile: bool = False,
 ) -> bool:
     """Install the opt-in shift-equivariant window-register decoder on ``klvae``."""
-    if getattr(klvae, "_omni_h3_vae_window_register_installed", False):
+    if getattr(klvae, "_omni_h3_winvae_installed", False):
         return True
     if not has_accelerated_win3d_attention_backend(device):
         return False
     if not _validate_vit3d_decoder_contract(klvae):
         logger.warning(
-            "Skipping MiniMax-H3 window-register VAE decoder: checkpoint %s does not match ViT3DDecoder contract",
+            "Skipping MiniMax-H3 WinVAE decoder: checkpoint %s does not match ViT3DDecoder contract",
             type(klvae).__name__,
         )
         return False
 
-    cfg = config or WindowRegisterConfig()
+    cfg = config or WinVAEConfig()
     reference_tiled_decode = klvae.tiled_decode
-    runner = _WindowRegisterRunner(
+    runner = _WinVAERunner(
         klvae,
         reference_tiled_decode,
         cfg,
@@ -1710,12 +1590,12 @@ def install_h3_vae_window_register(
         return runner.decode(z)
 
     klvae._omni_reference_tiled_decode = reference_tiled_decode
-    klvae._omni_window_register_runner = runner
+    klvae._omni_winvae_runner = runner
     klvae.tiled_decode = MethodType(_patched_tiled_decode, klvae)
-    klvae._omni_h3_vae_window_register_installed = True
+    klvae._omni_h3_winvae_installed = True
     backend = resolve_win3d_attention_backend(device)
     logger.info(
-        "Installed MiniMax-H3 opt-in window-register VAE decoder: "
+        "Installed MiniMax-H3 opt-in WinVAE decoder: "
         "window_size=%d grid_stride=%d bilinear=%s halo_lat=%d deblock_16px=%s compile=%s device=%s attn_backend=%s",
         cfg.window_size,
         cfg.grid_stride,
@@ -1730,12 +1610,12 @@ def install_h3_vae_window_register(
 
 
 __all__ = [
-    "WindowRegisterConfig",
+    "WinVAEConfig",
     "build_grid_anchors",
     "compute_split_halo_grid_2d",
     "compute_split_halo_slices",
     "deblock_patch_edges_2d",
-    "install_h3_vae_window_register",
+    "install_h3_winvae",
     "merge_split_halo_grid_2d",
     "merge_split_halo_strips",
     "win3d_clamped_gridreg_op",

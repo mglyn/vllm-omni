@@ -20,12 +20,6 @@ from vllm_omni.platforms.npu import is_a5
 
 from .dispatch import resolve_h3_vae_operators
 from .qk_norm_rope import try_rms_norm_npu, try_rotary_npu
-from .win3d_attention import (
-    WIN3D_ATTENTION_BACKENDS,
-    Win3DAttentionBackend,
-    resolve_win3d_attention_backend,
-)
-from .window_register import WindowRegisterConfig, install_h3_vae_window_register
 
 logger = init_logger(__name__)
 
@@ -340,11 +334,4 @@ def _install_npu_operators(decoder: nn.Module) -> bool:
     return True
 
 
-__all__ = [
-    "WindowRegisterConfig",
-    "WIN3D_ATTENTION_BACKENDS",
-    "Win3DAttentionBackend",
-    "install_h3_vae_optimizations",
-    "install_h3_vae_window_register",
-    "resolve_win3d_attention_backend",
-]
+__all__ = ["install_h3_vae_optimizations"]
