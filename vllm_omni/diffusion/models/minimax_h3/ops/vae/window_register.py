@@ -11,18 +11,17 @@ across 15-60 tiles per clip.
 This module provides an opt-in window-register decoding path that eliminates
 overlapping tile compute while preserving near-lossless visual fidelity:
   1. Stride-matched FP32 spatial RoPE (step = 2/16) preserves local relative phase.
-  2. 4-Box Overlap Mixture attention draws both patch keys and register keys from
-     the same fixed WxW (default 16x16 = 256) anchor boxes B_g, weighted by C^1
-     smoothstep box-overlap weights w_g that transition strictly across adjacent
-     box overlaps. Interior patches share an identical fixed 16x16 key set (zero
-     16px sliding-window patch-grid sawtooth on smooth gradients), while overlap
-     patches transition smoothly without box seams or moving-object jelly.
+  2. Exact-cardinality clamped WxW sliding window attention gives every interior and
+     border patch an identical WxW spatial receptive field (default 16x16 = 256 keys).
   3. Exact-RoPE spatially-anchored Grid Registers (default grid_stride=12) rotate
      each anchor's register keys by exact anchor coordinates ``(0, cy_anchor[g], cx_anchor[g])``
-     so patches reuse ``qp_rot`` directly (no separate ``qp_reg``) and fold both
-     register and patch keys of each active anchor box into a single unmasked
-     online-softmax pass via exact log2(w_a) running-max shifting.
-  4. Multi-GPU parallel_tiling partitions the latent frame across an aspect-aware
+     so patches reuse ``qp_rot`` directly (no separate ``qp_reg``) and attend to up to 4
+     surrounding anchors as independent softmax keys biased by C^1 smoothstep ``+log(w_a)``.
+     This eliminates both anchor-midpoint seams and moving-object jelly/smear.
+  4. Per-frame pure-spatial 16px patch-edge coherent deblocking (``deblock_16px=True``)
+     removes subtle sliding-window patch-boundary sawtooth on smooth gradients (skin, sky,
+     sclera) without temporal coupling or softening sharp micro-textures.
+  5. Multi-GPU parallel_tiling partitions the latent frame across an aspect-aware
      2D spatial grid (P_h x P_w = sp_size, e.g. 1x2/2x1 on 2 GPUs, 2x2 on 4 GPUs,
      2x4/4x2 on 8 GPUs) with a narrow seam halo (default 4 latent tokens = 64px),
      requiring zero inter-layer communication and one all_gather + 2D feather blend.
@@ -74,6 +73,7 @@ class WindowRegisterConfig:
     bilinear: bool = True
     halo_lat: int = 4
     compile_blocks: bool = False
+    deblock_16px: bool = True
 
     def __post_init__(self) -> None:
         if self.window_size <= 0:
@@ -1309,6 +1309,127 @@ def _linear_with_weight_dtype(linear: nn.Linear, tensor: torch.Tensor) -> torch.
     return out.to(tensor.dtype) if out.dtype != tensor.dtype else out
 
 
+def _deblock_patch_edges_1d(
+    img_fp32: torch.Tensor,
+    patch_size: int,
+    radius: int,
+    strength: float,
+    scale_t: torch.Tensor,
+    inv_tau_rough_sq: float,
+    inv_tau_sdiff_sq: float,
+    inv_tau_step_sq: float,
+) -> torch.Tensor:
+    """Vectorized 1D per-frame patch-boundary sawtooth-inverse compensation along the last axis."""
+    batch_size, channels, t_frames, height, width = img_fp32.shape
+    if patch_size < 6 or width < 2 * patch_size or width % patch_size != 0:
+        return img_fp32
+
+    n_w = width // patch_size
+    grid = img_fp32.reshape(batch_size, channels, t_frames, height, n_w, patch_size)
+
+    p0 = grid[..., :-1, patch_size - 1]
+    p1 = grid[..., :-1, patch_size - 2]
+    p2 = grid[..., :-1, patch_size - 3]
+    q0 = grid[..., 1:, 0]
+    q1 = grid[..., 1:, 1]
+    q2 = grid[..., 1:, 2]
+
+    g_l = p0 - p1
+    g_r = q1 - q0
+    delta = (q0 - p0) - 0.5 * (g_l + g_r)
+
+    d_mag = (delta * scale_t).abs().amax(dim=1, keepdim=True)
+    rough = (((p0 - 2.0 * p1 + p2).abs() + (q2 - 2.0 * q1 + q0).abs()) * scale_t).amax(dim=1, keepdim=True)
+    sdiff = ((g_l - g_r) * scale_t).abs().amax(dim=1, keepdim=True)
+    w_smooth = torch.exp(
+        -(rough * rough * inv_tau_rough_sq + sdiff * sdiff * inv_tau_sdiff_sq + d_mag * d_mag * inv_tau_step_sq)
+    )
+
+    n_seg = height // patch_size
+    if n_seg > 0:
+        h_lim = n_seg * patch_size
+        ws = w_smooth[:, :, :, :h_lim, :].reshape(batch_size, 1, t_frames, n_seg, patch_size, n_w - 1)
+        ds = delta[:, :, :, :h_lim, :].reshape(batch_size, channels, t_frames, n_seg, patch_size, n_w - 1)
+        seg_w = ws.sum(dim=4, keepdim=True) + 1e-6
+        seg_mean = (ws * ds).sum(dim=4, keepdim=True) / seg_w
+        conf = (seg_w * 0.25).clamp(0.0, 1.0)
+        d_eff_seg = (conf * (0.65 * seg_mean + 0.35 * ds) + (1.0 - conf) * ds).reshape(
+            batch_size, channels, t_frames, h_lim, n_w - 1
+        )
+        d_eff = d_eff_seg if h_lim == height else torch.cat([d_eff_seg, delta[:, :, :, h_lim:, :]], dim=3)
+    else:
+        d_eff = delta
+
+    corr = (0.5 * strength) * w_smooth * d_eff
+    ramp_l = torch.linspace(1.0 / radius, 1.0, radius, device=img_fp32.device, dtype=torch.float32)
+    ramp_r = torch.linspace(1.0, 1.0 / radius, radius, device=img_fp32.device, dtype=torch.float32)
+
+    out_grid = grid.clone()
+    out_grid[..., :-1, patch_size - radius : patch_size].add_(corr.unsqueeze(-1) * ramp_l)
+    out_grid[..., 1:, :radius].sub_(corr.unsqueeze(-1) * ramp_r)
+    return out_grid.reshape(batch_size, channels, t_frames, height, width)
+
+
+def deblock_patch_edges_2d(
+    video: torch.Tensor,
+    *,
+    patch_size: int = 16,
+    radius: int = 8,
+    strength: float = 0.92,
+    tau_rough: float = 22.0,
+    tau_sdiff: float = 18.0,
+    tau_step: float = 22.0,
+    channel_scale_255: tuple[float, ...] | None = None,
+) -> torch.Tensor:
+    """Pure-spatial, per-frame 2D patch-boundary sawtooth-inverse deblocking on ``[B, C, T, H, W]``.
+
+    Estimates extrapolated DC steps across ``patch_size`` boundaries, pools estimates coherently
+    within ``patch_size``-pixel edge segments weighted by a C^inf smoothness gate (preserving
+    sharp edges, hair, text, and micro-textures), and applies a linear counter-ramp over
+    ``radius`` pixels on each side. Performs zero temporal mixing across frames.
+    """
+    if video.ndim != 5 or strength <= 0.0 or patch_size < 6:
+        return video
+    eff_radius = min(max(1, int(radius)), patch_size // 2)
+    orig_dtype = video.dtype
+    channels = int(video.shape[1])
+    if channel_scale_255 is not None and len(channel_scale_255) == channels:
+        scale_t = torch.tensor(channel_scale_255, device=video.device, dtype=torch.float32).view(1, channels, 1, 1, 1)
+    else:
+        scale_t = torch.ones((1, channels, 1, 1, 1), device=video.device, dtype=torch.float32)
+
+    inv_tau_rough_sq = 1.0 / (tau_rough * tau_rough)
+    inv_tau_sdiff_sq = 1.0 / (tau_sdiff * tau_sdiff)
+    inv_tau_step_sq = 1.0 / (tau_step * tau_step)
+
+    x = video.float().contiguous()
+    x = _deblock_patch_edges_1d(
+        x, patch_size, eff_radius, strength, scale_t, inv_tau_rough_sq, inv_tau_sdiff_sq, inv_tau_step_sq
+    )
+    x = _deblock_patch_edges_1d(
+        x.transpose(-2, -1).contiguous(),
+        patch_size,
+        eff_radius,
+        strength,
+        scale_t,
+        inv_tau_rough_sq,
+        inv_tau_sdiff_sq,
+        inv_tau_step_sq,
+    ).transpose(-2, -1)
+    return x.contiguous().to(orig_dtype)
+
+
+def _resolve_channel_scale_255(klvae: nn.Module, channels: int) -> tuple[float, ...]:
+    """Map normalized decoder output channels to [0, 255] RGB units for scale-exact gating."""
+    transform_rev = getattr(getattr(klvae, "processor", None), "transform_rev", None)
+    if transform_rev is None:
+        transform_rev = getattr(klvae, "transform_rev", None)
+    inv_std = getattr(transform_rev, "std", None)
+    if inv_std is not None and len(inv_std) == channels and all(float(s) > 0.0 for s in inv_std):
+        return tuple(255.0 / float(s) for s in inv_std)
+    return tuple(127.5 for _ in range(channels))
+
+
 class _WindowRegisterRunner:
     """State holder and cached geometry table for window-register MiniMax-H3 video VAE decode."""
 
@@ -1493,12 +1614,19 @@ class _WindowRegisterRunner:
 
         # Unpack [B, T*H*W, out_ch*pst*ps*ps] -> [B, out_ch, T*pst, H*ps, W*ps].
         out_ch = out.shape[-1] // (patch_size_t * patch_size * patch_size)
-        return (
+        decoded = (
             out.view(batch_size, t_lat, h_lat, w_lat, out_ch, patch_size_t, patch_size, patch_size)
             .permute(0, 4, 1, 5, 2, 6, 3, 7)
             .contiguous()
             .reshape(batch_size, out_ch, t_lat * patch_size_t, h_lat * patch_size, w_lat * patch_size)
         )
+        if self.config.deblock_16px:
+            decoded = deblock_patch_edges_2d(
+                decoded,
+                patch_size=patch_size,
+                channel_scale_255=_resolve_channel_scale_255(klvae, out_ch),
+            )
+        return decoded
 
     def _parallel_state(self) -> tuple[int, int, Any]:
         if not bool(getattr(self.klvae, "parallel_tiling", False)):
@@ -1588,11 +1716,12 @@ def install_h3_vae_window_register(
     backend = resolve_win3d_attention_backend(device)
     logger.info(
         "Installed MiniMax-H3 opt-in window-register VAE decoder: "
-        "window_size=%d grid_stride=%d bilinear=%s halo_lat=%d compile=%s device=%s attn_backend=%s",
+        "window_size=%d grid_stride=%d bilinear=%s halo_lat=%d deblock_16px=%s compile=%s device=%s attn_backend=%s",
         cfg.window_size,
         cfg.grid_stride,
         cfg.bilinear,
         cfg.halo_lat,
+        cfg.deblock_16px,
         bool(cfg.compile_blocks or allow_compile),
         device,
         backend.name,
@@ -1605,6 +1734,7 @@ __all__ = [
     "build_grid_anchors",
     "compute_split_halo_grid_2d",
     "compute_split_halo_slices",
+    "deblock_patch_edges_2d",
     "install_h3_vae_window_register",
     "merge_split_halo_grid_2d",
     "merge_split_halo_strips",

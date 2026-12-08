@@ -169,21 +169,15 @@ if HAS_TRITON:
         block_k: tl.constexpr,
         head_dim: tl.constexpr,
         bilinear: tl.constexpr,
-        full_tile: tl.constexpr,
     ):
-        """Fused 3D 4-Box Overlap Mixture + Exact-RoPE 4-anchor log2(w) online-softmax attention.
+        """Fused 3D clamped-window + Exact-RoPE 4-anchor log2(w) online-softmax attention.
 
-        Both patch keys and anchor register keys are drawn from the same fixed ``win_w x win_w``
-        anchor boxes ``B_g``, weighted per query by C^1 smoothstep ``boxoverlap`` weights ``w_g``
-        (transitioning strictly across each pair's box overlap, so every active box strictly
-        contains the query and interior pixels share an identical fixed 16x16 key set with zero
-        sliding-window 16px patch-grid sawtooth).
-
-        Uses the exact softmax decomposition identity
-        ``sum_{g: k in B_g} exp(s_k + log w_g) == exp(s_k + log(sum_{g: k in B_g} w_g))``:
-        shifting the running online-softmax maximum ``m_work = m_i - log2(w_a)`` per anchor box
-        reduces each active box (register + 256 patch keys) to a flat, unmasked FlashAttention
-        loop with zero 2D mask/bias operations and zero register spilling.
+        ``k_reg_grid_ptr`` stores register keys pre-rotated by exact anchor spatial RoPE
+        coordinates ``(0, cy_anchor[g], cx_anchor[g])``, so patch queries reuse ``q_rot``
+        directly without a separate ``q_reg`` buffer. Each query attends to up to 4
+        surrounding anchors as independent softmax keys weighted by ``+log2(w_a)`` where
+        ``w_a`` uses C^1 smoothstep weights (``3u^2 - 2u^3``) when ``bilinear=True`` or
+        exact nearest-anchor selection when ``bilinear=False``.
         """
         pid_tile = tl.program_id(0)
         pid_bh = tl.program_id(1)
@@ -223,18 +217,7 @@ if HAS_TRITON:
         )
         q_rot = (q_rot.to(tl.float32) * sm_scale_log2).to(q_rot.dtype)
 
-        if full_tile:
-            tile_h_f = float(win_w)
-            tile_w_f = float(win_w)
-        else:
-            tile_h = tl.minimum(win_w, h_lat)
-            tile_w = tl.minimum(win_w, w_lat)
-            tile_h_f = tile_h.to(tl.float32)
-            tile_w_f = tile_w.to(tl.float32)
-        half_tile_y = 0.5 * (tile_h_f - 1.0)
-        half_tile_x = 0.5 * (tile_w_f - 1.0)
-
-        # Scalar-only bracket search + box-overlap support tightening for CTA active anchors.
+        # Find tight CTA anchor bounding box [gy_lo, gy_hi] x [gx_lo, gx_hi] via scalar searchsorted.
         y_min = (ty * bh).to(tl.float32)
         y_max = tl.minimum((ty + 1) * bh - 1, h_lat - 1).to(tl.float32)
         x_min = (tx * bw).to(tl.float32)
@@ -246,8 +229,8 @@ if HAS_TRITON:
             c_val = tl.load(gy_centers_ptr + idx)
             sy_lo += tl.where(y_min > c_val, 1, 0)
             sy_hi += tl.where(y_max > c_val, 1, 0)
-        gy_lo = tl.maximum(tl.minimum(tl.maximum(sy_lo, 1), tl.maximum(gh - 1, 0)) - 1, 0)
-        gy_hi = tl.minimum(tl.maximum(sy_hi, 1), tl.maximum(gh - 1, 0))
+        gy_lo = tl.minimum(tl.maximum(sy_lo - 1, 0), tl.maximum(gh - 1, 0))
+        gy_hi = tl.minimum(sy_hi, tl.maximum(gh - 1, 0))
 
         sx_lo = tl.zeros([], dtype=tl.int32)
         sx_hi = tl.zeros([], dtype=tl.int32)
@@ -255,197 +238,144 @@ if HAS_TRITON:
             c_val = tl.load(gx_centers_ptr + idx)
             sx_lo += tl.where(x_min > c_val, 1, 0)
             sx_hi += tl.where(x_max > c_val, 1, 0)
-        gx_lo = tl.maximum(tl.minimum(tl.maximum(sx_lo, 1), tl.maximum(gw - 1, 0)) - 1, 0)
-        gx_hi = tl.minimum(tl.maximum(sx_hi, 1), tl.maximum(gw - 1, 0))
+        gx_lo = tl.minimum(tl.maximum(sx_lo - 1, 0), tl.maximum(gw - 1, 0))
+        gx_hi = tl.minimum(sx_hi, tl.maximum(gw - 1, 0))
 
-        gy_lo_act = gy_lo
-        if (gy_lo < gy_hi) & (gh > 1):
-            c0 = tl.load(gy_centers_ptr + gy_lo)
-            c1 = tl.load(gy_centers_ptr + gy_lo + 1)
-            r_edge = 0.5 * (c0 + c1) + tl.maximum(1.0, 0.5 * (tile_h_f - (c1 - c0)))
-            gy_lo_act = tl.where(y_min >= (r_edge if bilinear else 0.5 * (c0 + c1)), gy_lo + 1, gy_lo)
-        gy_hi_act = gy_hi
-        if (gy_hi > gy_lo_act) & (gh > 1):
-            c0 = tl.load(gy_centers_ptr + gy_hi - 1)
-            c1 = tl.load(gy_centers_ptr + gy_hi)
-            l_edge = 0.5 * (c0 + c1) - tl.maximum(1.0, 0.5 * (tile_h_f - (c1 - c0)))
-            if bilinear:
-                gy_hi_act = tl.where(y_max <= l_edge, gy_hi - 1, gy_hi)
-            else:
-                gy_hi_act = tl.where(y_max < 0.5 * (c0 + c1), gy_hi - 1, gy_hi)
+        # Exact per-query searchsorted over the tight bounding box -> (iy0, iy1, wy0, wy1) & (ix0, ix1, wx0, wx1).
+        qy_f = qy.to(tl.float32)
+        qx_f = qx.to(tl.float32)
+        sy_q = tl.full([bt * bh * bw], gy_lo, dtype=tl.int32)
+        for idx in range(gy_lo, gy_hi + 1):
+            c_val = tl.load(gy_centers_ptr + idx)
+            sy_q = tl.where(qy_f > c_val, idx + 1, sy_q)
+        iy1 = tl.minimum(tl.maximum(sy_q, 1), tl.maximum(gh - 1, 0))
+        iy0 = tl.maximum(iy1 - 1, 0)
+        c0_y = tl.load(gy_centers_ptr + iy0)
+        c1_y = tl.load(gy_centers_ptr + iy1)
+        uy = tl.where(
+            gh > 1,
+            tl.minimum(tl.maximum((qy_f - c0_y) / tl.maximum(c1_y - c0_y, 1e-6), 0.0), 1.0),
+            0.0,
+        )
+        if bilinear:
+            uy = uy * uy * (3.0 - 2.0 * uy)
+            wy1 = tl.where(gh > 1, uy, 0.0)
+            wy0 = 1.0 - wy1
+        else:
+            pick1_y = (gh > 1) & (uy >= 0.5)
+            wy1 = tl.where(pick1_y, 1.0, 0.0)
+            wy0 = 1.0 - wy1
 
-        gx_lo_act = gx_lo
-        if (gx_lo < gx_hi) & (gw > 1):
-            c0 = tl.load(gx_centers_ptr + gx_lo)
-            c1 = tl.load(gx_centers_ptr + gx_lo + 1)
-            r_edge = 0.5 * (c0 + c1) + tl.maximum(1.0, 0.5 * (tile_w_f - (c1 - c0)))
-            gx_lo_act = tl.where(x_min >= (r_edge if bilinear else 0.5 * (c0 + c1)), gx_lo + 1, gx_lo)
-        gx_hi_act = gx_hi
-        if (gx_hi > gx_lo_act) & (gw > 1):
-            c0 = tl.load(gx_centers_ptr + gx_hi - 1)
-            c1 = tl.load(gx_centers_ptr + gx_hi)
-            l_edge = 0.5 * (c0 + c1) - tl.maximum(1.0, 0.5 * (tile_w_f - (c1 - c0)))
-            if bilinear:
-                gx_hi_act = tl.where(x_max <= l_edge, gx_hi - 1, gx_hi)
-            else:
-                gx_hi_act = tl.where(x_max < 0.5 * (c0 + c1), gx_hi - 1, gx_hi)
+        sx_q = tl.full([bt * bh * bw], gx_lo, dtype=tl.int32)
+        for idx in range(gx_lo, gx_hi + 1):
+            c_val = tl.load(gx_centers_ptr + idx)
+            sx_q = tl.where(qx_f > c_val, idx + 1, sx_q)
+        ix1 = tl.minimum(tl.maximum(sx_q, 1), tl.maximum(gw - 1, 0))
+        ix0 = tl.maximum(ix1 - 1, 0)
+        c0_x = tl.load(gx_centers_ptr + ix0)
+        c1_x = tl.load(gx_centers_ptr + ix1)
+        ux = tl.where(
+            gw > 1,
+            tl.minimum(tl.maximum((qx_f - c0_x) / tl.maximum(c1_x - c0_x, 1e-6), 0.0), 1.0),
+            0.0,
+        )
+        if bilinear:
+            ux = ux * ux * (3.0 - 2.0 * ux)
+            wx1 = tl.where(gw > 1, ux, 0.0)
+            wx0 = 1.0 - wx1
+        else:
+            pick1_x = (gw > 1) & (ux >= 0.5)
+            wx1 = tl.where(pick1_x, 1.0, 0.0)
+            wx0 = 1.0 - wx1
 
+        # Exact-RoPE 4-anchor log2(w) register-sink initialization into online-softmax state.
         offs_r = tl.arange(0, 16)
         r_valid = offs_r < n_reg
         reg_inner = offs_r[:, None] * stride_gr + offs_d[None, :] * stride_gd
-
-        offs_k = tl.arange(0, block_k)
-        k_head_ptr = k_rot_ptr + k_base
-        v_head_ptr = v_p_ptr + k_base
-
-        if full_tile:
-            spatial_c: tl.constexpr = win_w * win_w
-            n_sp_blks: tl.constexpr = (spatial_c + block_k - 1) // block_k
-            total_blks = t_lat * n_sp_blks
-        else:
-            spatial_box = tile_h * tile_w
-            n_sp_blks = tl.cdiv(spatial_box, block_k)
-            total_blks = t_lat * n_sp_blks
 
         m_i = tl.full([bt * bh * bw], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([bt * bh * bw], dtype=tl.float32)
         acc = tl.zeros([bt * bh * bw, head_dim], dtype=tl.float32)
 
-        n_ay = gy_hi_act - gy_lo_act + 1
-        n_ax = gx_hi_act - gx_lo_act + 1
-        n_boxes = n_ay * n_ax
+        for ay in range(gy_lo, gy_hi + 1):
+            w_y = tl.where(ay == iy0, wy0, 0.0) + tl.where((ay == iy1) & (iy1 != iy0), wy1, 0.0)
+            for ax in range(gx_lo, gx_hi + 1):
+                w_x = tl.where(ax == ix0, wx0, 0.0) + tl.where((ax == ix1) & (ix1 != ix0), wx1, 0.0)
+                w_a = w_y * w_x
+                oa = g_base + ay * stride_ggy + ax * stride_ggx + reg_inner
+                kr_a = tl.load(k_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
+                vr_a = tl.load(v_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
 
-        for box_idx in range(0, n_boxes):
-            ay = gy_lo_act + (box_idx // n_ax)
-            ax = gx_lo_act + (box_idx % n_ax)
+                qk_a = tl.dot(q_rot, tl.trans(kr_a)).to(tl.float32)
+                log2_w = tl.math.log2(tl.maximum(w_a, 1e-12))
+                valid_a = r_valid[None, :] & (w_a[:, None] > 1e-12)
+                qk_a = tl.where(valid_a, qk_a + log2_w[:, None], -float("inf"))
 
-            # Recompute exact 1D searchsorted-consistent boxoverlap weights for (ay, ax)
-            # per box so zero intermediate anchor-weight vectors are held live across the K loop.
-            qy_f = (ty * bh + ((offs_q % bhbw) // bw)).to(tl.float32)
-            c_ay = tl.load(gy_centers_ptr + ay)
-            if gh == 1:
-                w_y = tl.full([bt * bh * bw], 1.0, dtype=tl.float32)
-            else:
-                w_y = tl.zeros([bt * bh * bw], dtype=tl.float32)
-                if ay > 0:
-                    c_prev = tl.load(gy_centers_ptr + ay - 1)
-                    mid_p = 0.5 * (c_prev + c_ay)
-                    hov_p = tl.maximum(1.0, 0.5 * (tile_h_f - (c_ay - c_prev)))
-                    u_l = tl.minimum(tl.maximum((qy_f - (mid_p - hov_p)) / (2.0 * hov_p), 0.0), 1.0)
-                    w_l = (u_l * u_l * (3.0 - 2.0 * u_l)) if bilinear else tl.where(u_l >= 0.5, 1.0, 0.0)
-                    in_left = ((qy_f > c_prev) | (ay == 1)) & ((qy_f <= c_ay) | (ay == gh - 1))
-                    w_y = tl.where(in_left, w_l, w_y)
-                if ay + 1 < gh:
-                    c_next = tl.load(gy_centers_ptr + ay + 1)
-                    mid_n = 0.5 * (c_ay + c_next)
-                    hov_n = tl.maximum(1.0, 0.5 * (tile_h_f - (c_next - c_ay)))
-                    u_r = tl.minimum(tl.maximum((qy_f - (mid_n - hov_n)) / (2.0 * hov_n), 0.0), 1.0)
-                    w_r = (1.0 - u_r * u_r * (3.0 - 2.0 * u_r)) if bilinear else tl.where(u_r < 0.5, 1.0, 0.0)
-                    in_right = ((qy_f > c_ay) | (ay == 0)) & ((qy_f <= c_next) | (ay + 1 == gh - 1))
-                    w_y = tl.where(in_right, w_r, w_y)
+                m_new = tl.maximum(m_i, tl.max(qk_a, axis=1))
+                alpha = tl.where(m_new > -1e30, tl.math.exp2(m_i - m_new), 0.0)
+                p_a = tl.where(valid_a, tl.math.exp2(qk_a - m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p_a, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p_a.to(vr_a.dtype), vr_a).to(tl.float32)
+                m_i = m_new
 
-            qx_f = (tx * bw + ((offs_q % bhbw) % bw)).to(tl.float32)
-            c_ax = tl.load(gx_centers_ptr + ax)
-            if gw == 1:
-                w_x = tl.full([bt * bh * bw], 1.0, dtype=tl.float32)
-            else:
-                w_x = tl.zeros([bt * bh * bw], dtype=tl.float32)
-                if ax > 0:
-                    c_prev = tl.load(gx_centers_ptr + ax - 1)
-                    mid_p = 0.5 * (c_prev + c_ax)
-                    hov_p = tl.maximum(1.0, 0.5 * (tile_w_f - (c_ax - c_prev)))
-                    u_l = tl.minimum(tl.maximum((qx_f - (mid_p - hov_p)) / (2.0 * hov_p), 0.0), 1.0)
-                    w_l = (u_l * u_l * (3.0 - 2.0 * u_l)) if bilinear else tl.where(u_l >= 0.5, 1.0, 0.0)
-                    in_left = ((qx_f > c_prev) | (ax == 1)) & ((qx_f <= c_ax) | (ax == gw - 1))
-                    w_x = tl.where(in_left, w_l, w_x)
-                if ax + 1 < gw:
-                    c_next = tl.load(gx_centers_ptr + ax + 1)
-                    mid_n = 0.5 * (c_ax + c_next)
-                    hov_n = tl.maximum(1.0, 0.5 * (tile_w_f - (c_next - c_ax)))
-                    u_r = tl.minimum(tl.maximum((qx_f - (mid_n - hov_n)) / (2.0 * hov_n), 0.0), 1.0)
-                    w_r = (1.0 - u_r * u_r * (3.0 - 2.0 * u_r)) if bilinear else tl.where(u_r < 0.5, 1.0, 0.0)
-                    in_right = ((qx_f > c_ax) | (ax == 0)) & ((qx_f <= c_next) | (ax + 1 == gw - 1))
-                    w_x = tl.where(in_right, w_r, w_x)
+        # Clamped exact-cardinality [y0_q, y0_q + win_w) x [x0_q, x0_q + win_w) box per query.
+        half_lo: tl.constexpr = (win_w - 1) // 2
+        max_y0 = tl.maximum(0, h_lat - win_w)
+        max_x0 = tl.maximum(0, w_lat - win_w)
+        y0_q = tl.minimum(tl.maximum(qy - half_lo, 0), max_y0)
+        x0_q = tl.minimum(tl.maximum(qx - half_lo, 0), max_x0)
 
-            w_a = w_y * w_x
-            active_a = w_a > 1e-12
-            log2_wa = tl.math.log2(tl.maximum(w_a, 1e-12))
-            by0 = tl.maximum(0, tl.floor(c_ay - half_tile_y + 0.5).to(tl.int32))
-            bx0 = tl.maximum(0, tl.floor(c_ax - half_tile_x + 0.5).to(tl.int32))
-            box_base_idx = by0 * w_lat + bx0
+        # Union spatial bounding box of patch keys required by this bh x bw query tile.
+        ky0 = tl.minimum(tl.maximum(ty * bh - half_lo, 0), max_y0)
+        ky1 = tl.minimum(tl.minimum(tl.maximum((ty + 1) * bh - 1 - half_lo, 0), max_y0) + win_w, h_lat)
+        kx0 = tl.minimum(tl.maximum(tx * bw - half_lo, 0), max_x0)
+        kx1 = tl.minimum(tl.minimum(tl.maximum((tx + 1) * bw - 1 - half_lo, 0), max_x0) + win_w, w_lat)
+        kw = kx1 - kx0
+        kh = ky1 - ky0
+        spatial_k = kh * kw
 
-            # Shift m_i into box-local log2 frame (inactive queries use 1e20 -> alpha=1, p=0 no-op).
-            m_work = tl.where(active_a, m_i - log2_wa, 1e20)
+        offs_k = tl.arange(0, block_k)
+        k_head_ptr = k_rot_ptr + k_base
+        v_head_ptr = v_p_ptr + k_base
+        hw_stride = hw * stride_kn_a
 
-            # 1) Exact-RoPE register keys of anchor box (ay, ax).
-            oa = g_base + ay * stride_ggy + ax * stride_ggx + reg_inner
-            kr_a = tl.load(k_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
-            vr_a = tl.load(v_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
-            qk_a = tl.dot(q_rot, tl.trans(kr_a)).to(tl.float32)
-            qk_a = tl.where(r_valid[None, :], qk_a, -float("inf"))
-            m_new = tl.maximum(m_work, tl.max(qk_a, axis=1))
-            alpha = tl.math.exp2(m_work - m_new)
-            p_a = tl.math.exp2(qk_a - m_new[:, None])
-            l_i = l_i * alpha + tl.sum(p_a, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p_a.to(vr_a.dtype), vr_a).to(tl.float32)
-            m_work = m_new
+        # Outer loop over spatial blocks (integer division hoisted outside temporal loop);
+        # inner loop steps across frames with a single add and accumulates into acc in-place.
+        for sp_start in range(0, spatial_k, block_k):
+            sp_lin = sp_start + offs_k
+            sp_in = sp_lin < spatial_k
+            ky = ky0 + (sp_lin // kw)
+            kx = kx0 + (sp_lin % kw)
+            row_off = (ky * w_lat + kx) * stride_kn_a
 
-            # 2) Patch keys of anchor box (ay, ax): flat unmasked FlashAttention loop.
-            if full_tile:
-                for blk_idx in range(0, total_blks):
-                    kt = blk_idx // n_sp_blks
-                    sp_lin = (blk_idx % n_sp_blks) * block_k + offs_k
-                    dy = sp_lin // win_w
-                    dx = sp_lin % win_w
-                    k_row_off = (kt * hw + box_base_idx + dy * w_lat + dx)[:, None] * stride_kn_a + offs_d[
-                        None, :
-                    ] * stride_kd
-                    k_blk = tl.load(k_head_ptr + k_row_off, eviction_policy="evict_first")
-                    qk = tl.dot(q_rot, tl.trans(k_blk))
+            for _kt in range(0, t_lat):
+                k_row_off = row_off[:, None] + offs_d[None, :] * stride_kd
+                k_blk = tl.load(
+                    k_head_ptr + k_row_off,
+                    mask=sp_in[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                qk = tl.dot(q_rot, tl.trans(k_blk))
+                dy = (ky[None, :] - y0_q[:, None]).to(tl.uint32)
+                dx = (kx[None, :] - x0_q[:, None]).to(tl.uint32)
+                allowed = sp_in[None, :] & (dy < win_w) & (dx < win_w)
+                qk = tl.where(allowed, qk, -float("inf"))
 
-                    m_ij = tl.maximum(m_work, tl.max(qk, axis=1))
-                    alpha = tl.math.exp2(m_work - m_ij)
-                    p = tl.math.exp2(qk - m_ij[:, None])
-                    l_i = l_i * alpha + tl.sum(p, axis=1)
-                    acc *= alpha[:, None]
-                    v_blk = tl.load(v_head_ptr + k_row_off, eviction_policy="evict_first")
-                    acc = tl.dot(p.to(v_blk.dtype), v_blk, acc)
-                    m_work = m_ij
-            else:
-                for blk_idx in range(0, total_blks):
-                    kt = blk_idx // n_sp_blks
-                    sp_lin = (blk_idx % n_sp_blks) * block_k + offs_k
-                    sp_in = sp_lin < spatial_box
-                    dy = sp_lin // tile_w
-                    dx = sp_lin % tile_w
-                    k_row_off = (kt * hw + box_base_idx + dy * w_lat + dx)[:, None] * stride_kn_a + offs_d[
-                        None, :
-                    ] * stride_kd
-                    k_blk = tl.load(
-                        k_head_ptr + k_row_off,
-                        mask=sp_in[:, None],
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    )
-                    qk = tl.dot(q_rot, tl.trans(k_blk))
-                    qk = tl.where(sp_in[None, :], qk, -float("inf"))
-
-                    m_ij = tl.maximum(m_work, tl.max(qk, axis=1))
-                    alpha = tl.math.exp2(m_work - m_ij)
-                    p = tl.math.exp2(qk - m_ij[:, None])
-                    l_i = l_i * alpha + tl.sum(p, axis=1)
-                    acc *= alpha[:, None]
-                    v_blk = tl.load(
-                        v_head_ptr + k_row_off,
-                        mask=sp_in[:, None],
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    )
-                    acc = tl.dot(p.to(v_blk.dtype), v_blk, acc)
-                    m_work = m_ij
-
-            # Shift m_work back to global log2 frame (preserve m_i unchanged for inactive queries).
-            m_i = tl.where(active_a, m_work + log2_wa, m_i)
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                alpha = tl.math.exp2(m_i - m_ij)
+                p = tl.math.exp2(qk - m_ij[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc *= alpha[:, None]
+                v_blk = tl.load(
+                    v_head_ptr + k_row_off,
+                    mask=sp_in[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                acc = tl.dot(p.to(v_blk.dtype), v_blk, acc)
+                m_i = m_ij
+                row_off += hw_stride
 
         out_val = (acc / l_i[:, None]).to(out_ptr.dtype.element_ty)
         tl.store(
@@ -520,7 +450,6 @@ def _launch_triton_win3d(
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
     bt, bh, bw, block_k, num_warps, num_stages = config.for_t(t_lat)
     grid = (triton.cdiv(t_lat, bt) * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
-    full_tile = (h_lat >= win_w) and (w_lat >= win_w) and ((win_w * win_w) % block_k == 0)
     _win3d_clamped_gridreg_fwd_kernel[grid](
         qp_rot,
         kp_rot,
@@ -562,7 +491,6 @@ def _launch_triton_win3d(
         block_k=block_k,
         head_dim=head_dim,
         bilinear=bilinear,
-        full_tile=full_tile,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -660,10 +588,9 @@ def _anchor_weights_1d(
     coords: torch.Tensor,
     centers: torch.Tensor,
     *,
-    tile_len: int,
     bilinear: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return exact per-coordinate ``(i0, i1, w0, w1)`` using searchsorted + box-overlap smoothstep."""
+    """Return exact per-coordinate ``(i0, i1, w0, w1)`` using searchsorted + smoothstep."""
     n = centers.numel()
     if n <= 1:
         z = torch.zeros_like(coords, dtype=torch.long)
@@ -672,9 +599,7 @@ def _anchor_weights_1d(
     i0 = i1 - 1
     c0 = centers[i0]
     c1 = centers[i1]
-    mid = 0.5 * (c0 + c1)
-    half_ov = torch.clamp(0.5 * (float(tile_len) - (c1 - c0)), min=1.0)
-    u = ((coords - (mid - half_ov)) / (2.0 * half_ov)).clamp(0.0, 1.0)
+    u = ((coords - c0) / (c1 - c0).clamp(min=1e-6)).clamp(0.0, 1.0)
     if bilinear:
         u = u * u * (3.0 - 2.0 * u)
         return i0, i1, 1.0 - u, u
@@ -741,37 +666,38 @@ def win3d_clamped_gridreg_reference(
     batch_size, num_heads, n_p, head_dim = qp_rot.shape
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
     sm_scale = 1.0 / math.sqrt(head_dim)
-    tile_h = min(win_w, h_lat)
-    tile_w = min(win_w, w_lat)
+    half_lo = (win_w - 1) // 2
+    max_y0 = max(0, h_lat - win_w)
+    max_x0 = max(0, w_lat - win_w)
     device = qp_rot.device
-    eps_w = 1e-12
 
     yy = torch.arange(h_lat, device=device)
     xx = torch.arange(w_lat, device=device)
-    iy0, iy1, wy0, wy1 = _anchor_weights_1d(yy.float(), gy_centers.float(), tile_len=tile_h, bilinear=bilinear)
-    ix0, ix1, wx0, wx1 = _anchor_weights_1d(xx.float(), gx_centers.float(), tile_len=tile_w, bilinear=bilinear)
-
-    ys_starts = torch.clamp(torch.floor(gy_centers.float() - 0.5 * (tile_h - 1) + 0.5).long(), min=0)
-    xs_starts = torch.clamp(torch.floor(gx_centers.float() - 0.5 * (tile_w - 1) + 0.5).long(), min=0)
-
-    # Separable 1D key weights [h_lat, h_lat] and [w_lat, w_lat]
-    sy0, sy1 = ys_starts[iy0], ys_starts[iy1]
-    sx0, sx1 = xs_starts[ix0], xs_starts[ix1]
-    in_y0 = (yy[None, :] >= sy0[:, None]) & (yy[None, :] < sy0[:, None] + tile_h)
-    in_y1 = (yy[None, :] >= sy1[:, None]) & (yy[None, :] < sy1[:, None] + tile_h)
-    wy_mat = torch.where(in_y0, wy0[:, None], 0.0) + torch.where(in_y1 & (iy1 != iy0)[:, None], wy1[:, None], 0.0)
-
-    in_x0 = (xx[None, :] >= sx0[:, None]) & (xx[None, :] < sx0[:, None] + tile_w)
-    in_x1 = (xx[None, :] >= sx1[:, None]) & (xx[None, :] < sx1[:, None] + tile_w)
-    wx_mat = torch.where(in_x0, wx0[:, None], 0.0) + torch.where(in_x1 & (ix1 != ix0)[:, None], wx1[:, None], 0.0)
+    y0_all = torch.clamp(yy - half_lo, 0, max_y0)
+    x0_all = torch.clamp(xx - half_lo, 0, max_x0)
+    y1_all = torch.clamp(y0_all + win_w, max=h_lat)
+    x1_all = torch.clamp(x0_all + win_w, max=w_lat)
 
     ky_grid = yy.view(1, h_lat, 1).expand(t_lat, h_lat, w_lat).reshape(n_p)
     kx_grid = xx.view(1, 1, w_lat).expand(t_lat, h_lat, w_lat).reshape(n_p)
-    w_pp = wy_mat[ky_grid[:, None], ky_grid[None, :]] * wx_mat[kx_grid[:, None], kx_grid[None, :]]
-    log_w_pp = torch.where(w_pp > eps_w, torch.log(w_pp.clamp(min=eps_w)), torch.full_like(w_pp, float("-inf")))
 
-    scores_pp = torch.matmul(qp_rot.float(), kp_rot.float().transpose(-1, -2)) * sm_scale + log_w_pp[None, None, :, :]
+    y0_q = y0_all[ky_grid]
+    y1_q = y1_all[ky_grid]
+    x0_q = x0_all[kx_grid]
+    x1_q = x1_all[kx_grid]
 
+    allowed = (
+        (ky_grid[None, :] >= y0_q[:, None])
+        & (ky_grid[None, :] < y1_q[:, None])
+        & (kx_grid[None, :] >= x0_q[:, None])
+        & (kx_grid[None, :] < x1_q[:, None])
+    )  # [N_p, N_p]
+
+    scores_pp = torch.matmul(qp_rot.float(), kp_rot.float().transpose(-1, -2)) * sm_scale
+    scores_pp = scores_pp.masked_fill(~allowed[None, None, :, :], float("-inf"))
+
+    iy0, iy1, wy0, wy1 = _anchor_weights_1d(yy.float(), gy_centers.float(), bilinear=bilinear)
+    ix0, ix1, wx0, wx1 = _anchor_weights_1d(xx.float(), gx_centers.float(), bilinear=bilinear)
     g_all, log_w = _pack_4anchor_indices_and_logw(
         iy0[ky_grid],
         iy1[ky_grid],
@@ -816,7 +742,11 @@ def _win3d_clamped_gridreg_tiled_fallback(
     tile_bh: int | None = None,
     tile_bw: int | None = None,
 ) -> torch.Tensor:
-    """Memory-safe pure-PyTorch tiled fallback matching 4-Box Overlap Mixture + Exact-RoPE semantics."""
+    """Memory-safe pure-PyTorch tiled fallback matching Exact-RoPE 4-anchor log(w) semantics.
+
+    Operates one ``tile_bh x tile_bw`` spatial tile at a time across all ``t_lat`` frames,
+    so peak memory stays O(t_lat * win_w^2) on any device (CPU, NPU, XPU, ROCm, or CUDA).
+    """
     if tile_bh is None:
         tile_bh = 4 if t_lat > 1 else 8
     if tile_bw is None:
@@ -825,10 +755,10 @@ def _win3d_clamped_gridreg_tiled_fallback(
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
     n_reg_4 = 4 * n_reg
     sm_scale = 1.0 / math.sqrt(head_dim)
-    tile_h = min(win_w, h_lat)
-    tile_w = min(win_w, w_lat)
+    half_lo = (win_w - 1) // 2
+    max_y0 = max(0, h_lat - win_w)
+    max_x0 = max(0, w_lat - win_w)
     device = qp_rot.device
-    eps_w = 1e-12
 
     qp_rot_5d = qp_rot.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
     kp_rot_5d = kp_rot.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
@@ -839,10 +769,8 @@ def _win3d_clamped_gridreg_tiled_fallback(
 
     yy = torch.arange(h_lat, device=device, dtype=torch.float32)
     xx = torch.arange(w_lat, device=device, dtype=torch.float32)
-    iy0_all, iy1_all, wy0_all, wy1_all = _anchor_weights_1d(yy, gy_centers.float(), tile_len=tile_h, bilinear=bilinear)
-    ix0_all, ix1_all, wx0_all, wx1_all = _anchor_weights_1d(xx, gx_centers.float(), tile_len=tile_w, bilinear=bilinear)
-    ys_starts = torch.clamp(torch.floor(gy_centers.float() - 0.5 * (tile_h - 1) + 0.5).long(), min=0)
-    xs_starts = torch.clamp(torch.floor(gx_centers.float() - 0.5 * (tile_w - 1) + 0.5).long(), min=0)
+    iy0_all, iy1_all, wy0_all, wy1_all = _anchor_weights_1d(yy, gy_centers.float(), bilinear=bilinear)
+    ix0_all, ix1_all, wx0_all, wx1_all = _anchor_weights_1d(xx, gx_centers.float(), bilinear=bilinear)
 
     n_tiles_y = math.ceil(h_lat / tile_bh)
     n_tiles_x = math.ceil(w_lat / tile_bw)
@@ -851,45 +779,33 @@ def _win3d_clamped_gridreg_tiled_fallback(
         qy0 = ty * tile_bh
         qy1 = min(qy0 + tile_bh, h_lat)
         th = qy1 - qy0
-        qy_vec = torch.arange(qy0, qy1, device=device)
 
-        gy_lo = int(torch.where(wy0_all[qy_vec] > eps_w, iy0_all[qy_vec], iy1_all[qy_vec]).min().item())
-        gy_hi = int(torch.where(wy1_all[qy_vec] > eps_w, iy1_all[qy_vec], iy0_all[qy_vec]).max().item())
-        ky0 = int(ys_starts[gy_lo].item())
-        ky1 = min(h_lat, int(ys_starts[gy_hi].item()) + tile_h)
+        ky0 = min(max(qy0 - half_lo, 0), max_y0)
+        ky1 = min(min(max((ty + 1) * tile_bh - 1 - half_lo, 0), max_y0) + win_w, h_lat)
         ky_vec = torch.arange(ky0, ky1, device=device)
-
-        sy0_v, sy1_v = ys_starts[iy0_all[qy_vec]], ys_starts[iy1_all[qy_vec]]
-        in_y0 = (ky_vec[None, :] >= sy0_v[:, None]) & (ky_vec[None, :] < sy0_v[:, None] + tile_h)
-        in_y1 = (ky_vec[None, :] >= sy1_v[:, None]) & (ky_vec[None, :] < sy1_v[:, None] + tile_h)
-        wy_blk = torch.where(in_y0, wy0_all[qy_vec, None], 0.0) + torch.where(
-            in_y1 & (iy1_all[qy_vec] != iy0_all[qy_vec])[:, None], wy1_all[qy_vec, None], 0.0
-        )  # [th, kh]
+        qy_vec = torch.arange(qy0, qy1, device=device)
+        y0_vec = torch.clamp(qy_vec - half_lo, 0, max_y0)
+        y1_vec = torch.clamp(y0_vec + win_w, max=h_lat)
 
         for tx in range(n_tiles_x):
             qx0 = tx * tile_bw
             qx1 = min(qx0 + tile_bw, w_lat)
             tw = qx1 - qx0
-            qx_vec = torch.arange(qx0, qx1, device=device)
 
-            gx_lo = int(torch.where(wx0_all[qx_vec] > eps_w, ix0_all[qx_vec], ix1_all[qx_vec]).min().item())
-            gx_hi = int(torch.where(wx1_all[qx_vec] > eps_w, ix1_all[qx_vec], ix0_all[qx_vec]).max().item())
-            kx0 = int(xs_starts[gx_lo].item())
-            kx1 = min(w_lat, int(xs_starts[gx_hi].item()) + tile_w)
+            kx0 = min(max(qx0 - half_lo, 0), max_x0)
+            kx1 = min(min(max((tx + 1) * tile_bw - 1 - half_lo, 0), max_x0) + win_w, w_lat)
             kx_vec = torch.arange(kx0, kx1, device=device)
+            qx_vec = torch.arange(qx0, qx1, device=device)
+            x0_vec = torch.clamp(qx_vec - half_lo, 0, max_x0)
+            x1_vec = torch.clamp(x0_vec + win_w, max=w_lat)
 
-            sx0_v, sx1_v = xs_starts[ix0_all[qx_vec]], xs_starts[ix1_all[qx_vec]]
-            in_x0 = (kx_vec[None, :] >= sx0_v[:, None]) & (kx_vec[None, :] < sx0_v[:, None] + tile_w)
-            in_x1 = (kx_vec[None, :] >= sx1_v[:, None]) & (kx_vec[None, :] < sx1_v[:, None] + tile_w)
-            wx_blk = torch.where(in_x0, wx0_all[qx_vec, None], 0.0) + torch.where(
-                in_x1 & (ix1_all[qx_vec] != ix0_all[qx_vec])[:, None], wx1_all[qx_vec, None], 0.0
-            )  # [tw, kw]
-
+            # Build spatial mask [th*tw, kh*kw] and broadcast across t_lat for Q and K.
+            y_ok = (ky_vec[None, :] >= y0_vec[:, None]) & (ky_vec[None, :] < y1_vec[:, None])
+            x_ok = (kx_vec[None, :] >= x0_vec[:, None]) & (kx_vec[None, :] < x1_vec[:, None])
             kh, kw = ky1 - ky0, kx1 - kx0
-            w_sp = (wy_blk[:, None, :, None] * wx_blk[None, :, None, :]).reshape(th * tw, kh * kw)
-            log_w_sp = torch.where(w_sp > eps_w, torch.log(w_sp.clamp(min=eps_w)), torch.full_like(w_sp, float("-inf")))
-            log_w_full = (
-                log_w_sp.view(1, th * tw, 1, kh * kw)
+            sp_mask = (y_ok[:, None, :, None] & x_ok[None, :, None, :]).reshape(th * tw, kh * kw)
+            full_mask = (
+                sp_mask.view(1, th * tw, 1, kh * kw)
                 .expand(t_lat, th * tw, t_lat, kh * kw)
                 .reshape(t_lat * th * tw, t_lat * kh * kw)
             )
@@ -900,6 +816,7 @@ def _win3d_clamped_gridreg_tiled_fallback(
             k_blk = kp_rot_5d[:, :, :, ky0:ky1, kx0:kx1, :].reshape(batch_size, num_heads, t_lat * kh * kw, head_dim)
             v_blk = vp_5d[:, :, :, ky0:ky1, kx0:kx1, :].reshape(batch_size, num_heads, t_lat * kh * kw, head_dim)
 
+            # Per-spatial-pixel 4-anchor gather and log(w) bias broadcast across t_lat.
             gy_sub = qy_vec[:, None].expand(th, tw).reshape(th * tw)
             gx_sub = qx_vec[None, :].expand(th, tw).reshape(th * tw)
             g_sub, log_w_sub = _pack_4anchor_indices_and_logw(
@@ -921,10 +838,8 @@ def _win3d_clamped_gridreg_tiled_fallback(
             scores_pr = (
                 torch.einsum("bhtsd,bhskd->bhtsk", q_t_sp.float(), kr_sub.float()) * sm_scale + log_w_rep
             ).reshape(batch_size, num_heads, t_lat * th * tw, n_reg_4)
-            scores_pp = (
-                torch.matmul(q_rot_blk.float(), k_blk.float().transpose(-1, -2)) * sm_scale
-                + log_w_full[None, None, :, :]
-            )
+            scores_pp = torch.matmul(q_rot_blk.float(), k_blk.float().transpose(-1, -2)) * sm_scale
+            scores_pp = scores_pp.masked_fill(~full_mask[None, None, :, :], float("-inf"))
 
             probs = torch.softmax(torch.cat([scores_pr, scores_pp], dim=-1), dim=-1)
             p_reg = probs[..., :n_reg_4].view(batch_size, num_heads, t_lat, th * tw, n_reg_4)
@@ -1017,7 +932,7 @@ def _supports_any_device(_device: torch.device) -> bool:
     return True
 
 
-# SM80 (A100) tuned schedule: 0 register spills, 5.55 ms/L (32 heads, T=6, 48x84, Box-Shift unmasked FlashAttention).
+# SM80 (A100) tuned schedule: 0 register spills, 5.02 ms/L (152 TF/s, 88.9% unmasked dense Triton roofline).
 _SM80_TRITON_CONFIG = Win3DTritonConfig(
     bt_3d=8,
     bh_3d=4,

@@ -70,12 +70,12 @@ path for the native non-causal `ViT3DDecoder` (enabled via
 `additional_config.video_vae_window_register=True` or
 `VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1`). It replaces overlapping 256px tiling
 with a single overlap-free pass combining stride-matched FP32 spatial RoPE,
-4-Box Overlap Mixture attention over fixed 16x16 anchor boxes, and Exact-RoPE
-spatially-anchored grid registers (default `grid_stride=12`, C^1 smoothstep
-box-overlap weights folded into an unmasked online-softmax FlashAttention pass via
-exact `log2(w_a)` running-max shifting — eliminating anchor-midpoint seams,
-moving-object jelly artifacts, and 16px sliding-window patch-grid sawtooth on
-smooth gradients).
+clamped 16x16 local spatial windows, Exact-RoPE spatially-anchored grid registers
+(default `grid_stride=12`, C^1 smoothstep 4-anchor `log(w)` softmax inside the fused
+online-softmax attention kernel, eliminating both anchor-midpoint seams and
+moving-object jelly artifacts), and a per-frame pure-spatial 16px patch-edge
+coherent deblocking pass (`deblock_16px=True`) that removes subtle sliding-window
+patch-boundary sawtooth on smooth gradients without temporal coupling or texture blur.
 
 The 3D clamped-window attention operator is isolated in `ops/vae/win3d_attention.py`
 behind a flat priority-ordered registry (`WIN3D_ATTENTION_BACKENDS`) mirroring

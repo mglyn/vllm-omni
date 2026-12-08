@@ -27,6 +27,7 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.window_register import (
     build_grid_anchors,
     compute_split_halo_grid_2d,
     compute_split_halo_slices,
+    deblock_patch_edges_2d,
     install_h3_vae_window_register,
     merge_split_halo_grid_2d,
     merge_split_halo_strips,
@@ -562,3 +563,47 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
         bilinear=True,
     )
     assert torch.equal(out_bnhd, sentinel.transpose(1, 2))
+
+
+def test_deblock_patch_edges_2d_smooth_step_sharp_edge_and_temporal_independence() -> None:
+    """Verify 16px coherent deblocking cancels smooth steps, spares sharp edges, and has zero temporal mixing."""
+    # 1. Smooth gradient + 6-gray-level 16px patch DC sawtooth -> step reduced by > 85%
+    h, w = 64, 64
+    xs = torch.linspace(80.0, 140.0, w, dtype=torch.float32).view(1, 1, 1, 1, w).expand(1, 3, 2, h, w)
+    sawtooth = torch.zeros_like(xs)
+    for b in range(16, w, 16):
+        sawtooth[..., b - 8 : b] -= 3.0
+        sawtooth[..., b : b + 8] += 3.0
+    corrupted = xs + sawtooth
+    fixed = deblock_patch_edges_2d(corrupted, patch_size=16)
+
+    step_before = (corrupted[..., 16] - corrupted[..., 15] - (corrupted[..., 15] - corrupted[..., 14])).abs().mean()
+    step_after = (fixed[..., 16] - fixed[..., 15] - (fixed[..., 15] - fixed[..., 14])).abs().mean()
+    assert step_before > 5.0
+    assert step_after < 0.8
+
+    # 2. Sharp 100-gray-level edge aligned exactly on x=16 -> virtually untouched (< 0.05 change)
+    sharp = torch.full((1, 3, 2, h, w), 30.0, dtype=torch.float32)
+    sharp[..., 16:] = 130.0
+    sharp_out = deblock_patch_edges_2d(sharp, patch_size=16)
+    assert (sharp_out - sharp).abs().max().item() < 0.05
+
+    # 3. Strict per-frame temporal independence: modifying frame 1 must not alter frame 0 by 1 ULP
+    video = corrupted.clone()
+    video[:, :, 1] = sharp[:, :, 1]
+    out_mixed = deblock_patch_edges_2d(video, patch_size=16)
+    assert torch.equal(out_mixed[:, :, 0], fixed[:, :, 0])
+    assert torch.equal(out_mixed[:, :, 1], sharp_out[:, :, 1])
+
+    # 4. Channel scale invariance: ImageNet-normalized input with channel_scale_255 matches [0, 255] pass
+    inv_std = (1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225)
+    scale_255 = tuple(255.0 / s for s in inv_std)
+    scale_t = torch.tensor(scale_255, dtype=torch.float32).view(1, 3, 1, 1, 1)
+    norm_in = (corrupted / scale_t) - 1.5
+    norm_out = deblock_patch_edges_2d(norm_in, patch_size=16, channel_scale_255=scale_255)
+    assert torch.allclose((norm_out + 1.5) * scale_t, fixed, atol=1e-4, rtol=1e-5)
+
+    # 5. Safe no-op on single-patch / non-multiple shapes or strength=0
+    small = torch.randn((1, 3, 2, 16, 16), dtype=torch.float32)
+    assert torch.equal(deblock_patch_edges_2d(small, patch_size=16), small)
+    assert torch.equal(deblock_patch_edges_2d(corrupted, patch_size=16, strength=0.0), corrupted)
