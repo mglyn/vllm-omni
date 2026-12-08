@@ -14,7 +14,9 @@ import torch.nn as nn
 from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_winvae_config
 from vllm_omni.diffusion.models.minimax_h3.winvae import attention as winvae_attention
 from vllm_omni.diffusion.models.minimax_h3.winvae.attention import (
+    CUDA_SM120_CUTE_BACKEND,
     PYTORCH_FALLBACK_BACKEND,
+    WIN3D_ATTENTION_BACKENDS,
     Win3DAttentionBackend,
     _win3d_clamped_gridreg_tiled_fallback,
     has_accelerated_win3d_attention_backend,
@@ -35,6 +37,7 @@ from vllm_omni.diffusion.models.minimax_h3.winvae.decoder import (
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
 )
+from vllm_omni.diffusion.models.minimax_h3.winvae.sm120 import supports_cuda_sm120_cute
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -618,3 +621,12 @@ def test_deblock_patch_edges_2d_smooth_step_sharp_edge_and_temporal_independence
     small = torch.randn((1, 3, 2, 16, 16), dtype=torch.float32)
     assert torch.equal(deblock_patch_edges_2d(small, patch_size=16), small)
     assert torch.equal(deblock_patch_edges_2d(corrupted, patch_size=16, strength=0.0), corrupted)
+
+
+def test_sm120_backend_registration_and_cpu_gating(monkeypatch) -> None:
+    names = [b.name for b in WIN3D_ATTENTION_BACKENDS]
+    assert CUDA_SM120_CUTE_BACKEND.name == "cuda_sm120_cute_tma"
+    assert names.index("cuda_sm120_cute_tma") < names.index("cuda_sm80_triton")
+    assert not supports_cuda_sm120_cute(torch.device("cpu"))
+    monkeypatch.setenv("VLLM_OMNI_DISABLE_H3_SM120_CUTE", "1")
+    assert not supports_cuda_sm120_cute(torch.device("cuda", 0))

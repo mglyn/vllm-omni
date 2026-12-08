@@ -3,6 +3,8 @@
 """Opt-in WinVAE overlap-free sliding-window + grid-register decoder for MiniMax-H3 Video VAE."""
 
 from .attention import (
+    CUDA_SM120_CUTE_BACKEND,
+    HAS_SM120_CUTE_DSL,
     PYTORCH_FALLBACK_BACKEND,
     WIN3D_ATTENTION_BACKENDS,
     Win3DAttentionBackend,
@@ -28,6 +30,8 @@ from .decoder import (
 )
 
 __all__ = [
+    "CUDA_SM120_CUTE_BACKEND",
+    "HAS_SM120_CUTE_DSL",
     "PYTORCH_FALLBACK_BACKEND",
     "WIN3D_ATTENTION_BACKENDS",
     "Win3DAttentionBackend",
