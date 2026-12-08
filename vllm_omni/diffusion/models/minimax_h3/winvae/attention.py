@@ -24,6 +24,13 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.platforms import current_omni_platform
 
+from .sm120 import (
+    HAS_SM120_CUTE_DSL,
+    supports_cuda_sm120_cute,
+    win3d_sm120_cute_forward,
+    win3d_sm120_cute_forward_into,
+)
+
 _SUPPORTED_HEAD_DIM = 64
 _SUPPORTED_MAX_REGISTERS = 16
 _RCP_LN2 = 1.4426950408889634
@@ -972,10 +979,19 @@ PYTORCH_FALLBACK_BACKEND = Win3DAttentionBackend(
     is_accelerated=False,
 )
 
+CUDA_SM120_CUTE_BACKEND = Win3DAttentionBackend(
+    name="cuda_sm120_cute_tma",
+    supports=supports_cuda_sm120_cute,
+    forward=win3d_sm120_cute_forward,
+    forward_into=win3d_sm120_cute_forward_into,
+    is_accelerated=True,
+)
+
 # Flat priority-ordered backend registry: plug in a new hardware backend (e.g. SM90/SM100/SM120
 # Triton/CUTLASS, ROCm, or Ascend NPU) by inserting one Win3DAttentionBackend entry above
 # triton_generic / PYTORCH_FALLBACK_BACKEND — no changes to winvae/decoder.py required.
 WIN3D_ATTENTION_BACKENDS: tuple[Win3DAttentionBackend, ...] = (
+    CUDA_SM120_CUTE_BACKEND,
     make_triton_win3d_backend("cuda_sm80_triton", _supports_cuda_sm80, _SM80_TRITON_CONFIG),
     make_triton_win3d_backend("triton_generic", _supports_triton_gpu, _GENERIC_TRITON_CONFIG),
     PYTORCH_FALLBACK_BACKEND,
@@ -1169,6 +1185,8 @@ def _win3d_clamped_gridreg_fake(
 
 
 __all__ = [
+    "CUDA_SM120_CUTE_BACKEND",
+    "HAS_SM120_CUTE_DSL",
     "PYTORCH_FALLBACK_BACKEND",
     "WIN3D_ATTENTION_BACKENDS",
     "Win3DAttentionBackend",
