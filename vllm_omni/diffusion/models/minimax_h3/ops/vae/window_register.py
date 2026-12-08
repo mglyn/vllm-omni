@@ -11,19 +11,23 @@ across 15-60 tiles per clip.
 This module provides an opt-in window-register decoding path that eliminates
 overlapping tile compute while preserving near-lossless visual fidelity:
   1. Stride-matched FP32 spatial RoPE (step = 2/16) preserves local relative phase.
-  2. Exact-cardinality clamped WxW sliding window attention gives every interior and
-     border patch an identical WxW spatial receptive field (default 16x16 = 256 keys).
+  2. 4-Box Overlap Mixture attention draws both patch keys and register keys from
+     the same fixed WxW (default 16x16 = 256) anchor boxes B_g, weighted by C^1
+     smoothstep box-overlap weights w_g that transition strictly across adjacent
+     box overlaps. Interior patches share an identical fixed 16x16 key set (zero
+     16px sliding-window patch-grid sawtooth on smooth gradients), while overlap
+     patches transition smoothly without box seams or moving-object jelly.
   3. Exact-RoPE spatially-anchored Grid Registers (default grid_stride=12) rotate
      each anchor's register keys by exact anchor coordinates ``(0, cy_anchor[g], cx_anchor[g])``
-     so patches reuse ``qp_rot`` directly (no separate ``qp_reg``) and attend to up to 4
-     surrounding anchors as independent softmax keys biased by C^1 smoothstep ``+log(w_a)``.
-     This eliminates both anchor-midpoint seams and moving-object jelly/smear.
+     so patches reuse ``qp_rot`` directly (no separate ``qp_reg``) and fold both
+     register and patch keys of each active anchor box into a single unmasked
+     online-softmax pass via exact log2(w_a) running-max shifting.
   4. Multi-GPU parallel_tiling partitions the latent frame across an aspect-aware
      2D spatial grid (P_h x P_w = sp_size, e.g. 1x2/2x1 on 2 GPUs, 2x2 on 4 GPUs,
      2x4/4x2 on 8 GPUs) with a narrow seam halo (default 4 latent tokens = 64px),
      requiring zero inter-layer communication and one all_gather + 2D feather blend.
 
-Because window-register decoding is near-lossless (~37-41 dB PSNR vs tiled)
+Because window-register decoding is near-lossless (~37-43 dB PSNR vs tiled)
 rather than bitwise-identical to overlapping 256px tiling, it is strictly opt-in via
 ``additional_config.video_vae_window_register=True`` or
 ``VLLM_OMNI_H3_VAE_WINDOW_REGISTER=1``.
