@@ -187,6 +187,44 @@ def test_runner_falls_back_on_small_or_cpu_latents():
     assert out.shape == (1, 3, 8, 256, 256)
 
 
+@pytest.mark.parametrize(("h_lat", "w_lat"), [(48, 84), (84, 48), (16, 16)])
+def test_exact_anchor_rope_identity(h_lat: int, w_lat: int):
+    klvae = _DummyKLVAE().eval()
+    recorded_ids: list[torch.Tensor] = []
+    orig_pos_embed = klvae.decoder.pos_embed
+
+    def _recording_pos_embed(ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        recorded_ids.append(ids.detach().clone())
+        return orig_pos_embed(ids)
+
+    klvae.decoder.pos_embed = _recording_pos_embed
+    runner = _WindowRegisterRunner(
+        klvae,
+        klvae.tiled_decode,
+        WindowRegisterConfig(grid_stride=12, window_size=16),
+        compile_blocks=False,
+    )
+    geom = runner._get_geometry(t_lat=2, h_lat=h_lat, w_lat=w_lat, device=torch.device("cpu"))
+    assert len(recorded_ids) == 3
+    ids_full, ids_anc, ids_tile = recorded_ids
+
+    ys, xs, _, _ = build_grid_anchors(h_lat, w_lat, grid_stride=12, tile_lat=16)
+    gh, gw = geom["gh"], geom["gw"]
+    tile_h, tile_w = min(16, h_lat), min(16, w_lat)
+    cy_full = ids_full.reshape(2, h_lat, w_lat, 3)[0, :, 0, 1]
+    cx_full = ids_full.reshape(2, h_lat, w_lat, 3)[0, 0, :, 2]
+    anc = ids_anc.reshape(gh, gw, 3)
+    cy_tile = ids_tile.reshape(2, tile_h, tile_w, 3)[0, :, 0, 1]
+    cx_tile = ids_tile.reshape(2, tile_h, tile_w, 3)[0, 0, :, 2]
+
+    # Temporal coordinate of anchors must be 0; spatial relative coordinate must match official tile RoPE exactly.
+    assert torch.allclose(anc[..., 0], torch.zeros_like(anc[..., 0]), atol=1e-7)
+    for i, y0 in enumerate(ys):
+        assert torch.allclose(cy_full[y0 : y0 + tile_h] - anc[i, 0, 1], cy_tile, atol=1e-6)
+    for j, x0 in enumerate(xs):
+        assert torch.allclose(cx_full[x0 : x0 + tile_w] - anc[0, j, 2], cx_tile, atol=1e-6)
+
+
 def test_cpu_custom_op_matches_reference():
     torch.manual_seed(0)
     t_lat, h_lat, w_lat, heads, dim = 2, 10, 12, 2, 64
@@ -194,18 +232,14 @@ def test_cpu_custom_op_matches_reference():
     _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
     gh, gw = len(gy), len(gx)
     qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
-    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
     vr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
 
-    out_op = win3d_clamped_gridreg_op(
-        qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True
-    )
+    out_op = win3d_clamped_gridreg_op(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True)
     out_ref = win3d_clamped_gridreg_reference(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -388,7 +422,6 @@ def test_tiled_pytorch_fallback_matches_dense_reference(t_lat: int, bilinear: bo
     _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
     gh, gw = len(gy), len(gx)
     qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
-    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
     kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
     vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32) * 0.5
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32) * 0.5
@@ -396,7 +429,6 @@ def test_tiled_pytorch_fallback_matches_dense_reference(t_lat: int, bilinear: bo
 
     out_tiled = _win3d_clamped_gridreg_tiled_fallback(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -411,7 +443,6 @@ def test_tiled_pytorch_fallback_matches_dense_reference(t_lat: int, bilinear: bo
     )
     out_ref = win3d_clamped_gridreg_reference(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -438,14 +469,12 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
     _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=8)
     gh, gw = len(gy), len(gx)
     qp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
-    qp_reg = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     kp_rot = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     vp = torch.randn(1, heads, n_p, dim, dtype=torch.float32)
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
     vr_grid = torch.randn(1, heads, gh, gw, 5, dim, dtype=torch.float32)
     expected = win3d_clamped_gridreg_reference(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -484,7 +513,6 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
     out_bnhd = torch.empty((1, n_p, heads, dim), dtype=torch.float32)
     win3d_clamped_gridreg_attn_into(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -515,14 +543,11 @@ def test_win3d_attention_backend_dispatch_and_default_fallback(monkeypatch):
         "WIN3D_ATTENTION_BACKENDS",
         (custom_backend, PYTORCH_FALLBACK_BACKEND),
     )
-    out_custom = win3d_clamped_gridreg_op(
-        qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True
-    )
+    out_custom = win3d_clamped_gridreg_op(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 8, True)
     assert torch.equal(out_custom, sentinel)
     out_bnhd.zero_()
     win3d_clamped_gridreg_attn_into(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,

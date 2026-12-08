@@ -36,17 +36,24 @@ def _require_cuda_triton() -> torch.device:
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("bilinear", [True, False])
-def test_triton_win3d_clamped_gridreg_matches_reference(dtype: torch.dtype, bilinear: bool):
+@pytest.mark.parametrize(("t_lat", "h_lat", "w_lat", "grid_stride"), [(2, 18, 22, 8), (2, 30, 34, 12), (1, 24, 28, 12)])
+def test_triton_win3d_clamped_gridreg_matches_reference(
+    dtype: torch.dtype,
+    bilinear: bool,
+    t_lat: int,
+    h_lat: int,
+    w_lat: int,
+    grid_stride: int,
+):
     device = _require_cuda_triton()
     torch.manual_seed(42)
 
-    t_lat, h_lat, w_lat, heads, dim = 2, 18, 22, 4, 64
+    heads, dim = 4, 64
     n_p = t_lat * h_lat * w_lat
-    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=8, tile_lat=16, device=device)
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=grid_stride, tile_lat=16, device=device)
     gh, gw = len(gy), len(gx)
 
     qp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=dtype) * 0.5
-    qp_reg = torch.randn(1, heads, n_p, dim, device=device, dtype=dtype) * 0.5
     kp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=dtype) * 0.5
     vp = torch.randn(1, heads, n_p, dim, device=device, dtype=dtype) * 0.5
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, device=device, dtype=dtype) * 0.5
@@ -54,11 +61,10 @@ def test_triton_win3d_clamped_gridreg_matches_reference(dtype: torch.dtype, bili
 
     with torch.inference_mode():
         actual = win3d_clamped_gridreg_op(
-            qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, bilinear
+            qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, bilinear
         )
         expected = win3d_clamped_gridreg_reference(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -85,25 +91,22 @@ def test_custom_op_torch_compile_fullgraph():
 
     t_lat, h_lat, w_lat, heads, dim = 2, 18, 20, 4, 64
     n_p = t_lat * h_lat * w_lat
-    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=16, tile_lat=16, device=device)
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=12, tile_lat=16, device=device)
     gh, gw = len(gy), len(gx)
 
     qp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.bfloat16)
-    qp_reg = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.bfloat16)
     kp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.bfloat16)
     vp = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.bfloat16)
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, device=device, dtype=torch.bfloat16)
     vr_grid = torch.randn(1, heads, gh, gw, 5, dim, device=device, dtype=torch.bfloat16)
 
     @torch.compile(fullgraph=True)
-    def _fn(a, b, c, d, e, f, y, x):
-        return win3d_clamped_gridreg_op(a, b, c, d, e, f, y, x, t_lat, h_lat, w_lat, 16, True)
+    def _fn(a, c, d, e, f, y, x):
+        return win3d_clamped_gridreg_op(a, c, d, e, f, y, x, t_lat, h_lat, w_lat, 16, True)
 
     with torch.inference_mode():
-        out_c = _fn(qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx)
-        out_e = win3d_clamped_gridreg_op(
-            qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, True
-        )
+        out_c = _fn(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx)
+        out_e = win3d_clamped_gridreg_op(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, True)
     assert torch.allclose(out_c.float(), out_e.float(), atol=1e-2, rtol=1e-2)
 
 
@@ -116,12 +119,11 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
     torch.manual_seed(11)
     t_lat, h_lat, w_lat, heads, dim = 2, 18, 20, 4, 64
     n_p = t_lat * h_lat * w_lat
-    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=16, tile_lat=16, device=device)
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=12, tile_lat=16, device=device)
     gh, gw = len(gy), len(gx)
 
     # Zero-copy `_into` write on FP16 matches reference transpose.
     qp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
-    qp_reg = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
     kp_rot = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
     vp = torch.randn(1, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
     kr_grid = torch.randn(1, heads, gh, gw, 5, dim, device=device, dtype=torch.float16) * 0.5
@@ -131,7 +133,6 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
     with torch.inference_mode():
         win3d_clamped_gridreg_attn_into(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -147,7 +148,6 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
         )
         expected = win3d_clamped_gridreg_reference(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -166,7 +166,6 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
     with torch.inference_mode():
         out_fp32 = win3d_clamped_gridreg_op(
             qp_rot.float(),
-            qp_reg.float(),
             kp_rot.float(),
             vp.float(),
             kr_grid.float(),
@@ -181,7 +180,6 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
         )
         ref_fp32 = win3d_clamped_gridreg_reference(
             qp_rot.float(),
-            qp_reg.float(),
             kp_rot.float(),
             vp.float(),
             kr_grid.float(),

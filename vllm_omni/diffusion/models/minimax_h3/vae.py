@@ -113,7 +113,7 @@ def _resolve_window_register_config() -> WindowRegisterConfig | None:
         if isinstance(grid_stride, bool) or not isinstance(grid_stride, int):
             raise ValueError("MiniMax H3 additional_config.video_vae_window_register_grid_stride must be an int")
     else:
-        raw_stride = os.environ.get(_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV, "16").strip()
+        raw_stride = os.environ.get(_VAE_WINDOW_REGISTER_GRID_STRIDE_ENV, "12").strip()
         try:
             grid_stride = int(raw_stride)
         except ValueError as exc:

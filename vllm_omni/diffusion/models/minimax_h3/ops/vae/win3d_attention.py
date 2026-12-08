@@ -34,10 +34,9 @@ _DENSE_REFERENCE_MAX_TOKENS = 2048
 Win3DAttentionFn = Callable[
     [
         torch.Tensor,  # qp_rot: [B, H, N_p, D]
-        torch.Tensor,  # qp_reg: [B, H, N_p, D]
         torch.Tensor,  # kp_rot: [B, H, N_p, D]
         torch.Tensor,  # vp: [B, H, N_p, D]
-        torch.Tensor,  # kr_grid: [B, H, gh, gw, n_reg, D]
+        torch.Tensor,  # kr_grid: [B, H, gh, gw, n_reg, D] (pre-rotated by anchor RoPE)
         torch.Tensor,  # vr_grid: [B, H, gh, gw, n_reg, D]
         torch.Tensor,  # gy_centers: [gh]
         torch.Tensor,  # gx_centers: [gw]
@@ -45,7 +44,7 @@ Win3DAttentionFn = Callable[
         int,  # h_lat
         int,  # w_lat
         int,  # win_w
-        bool,  # bilinear
+        bool,  # bilinear (True: C^1 smoothstep 4-anchor log(w); False: nearest 1-anchor)
     ],
     torch.Tensor | None,
 ]
@@ -53,10 +52,9 @@ Win3DAttentionFn = Callable[
 Win3DAttentionIntoFn = Callable[
     [
         torch.Tensor,  # qp_rot: [B, H, N_p, D]
-        torch.Tensor,  # qp_reg: [B, H, N_p, D]
         torch.Tensor,  # kp_rot: [B, H, N_p, D]
         torch.Tensor,  # vp: [B, H, N_p, D]
-        torch.Tensor,  # kr_grid: [B, H, gh, gw, n_reg, D]
+        torch.Tensor,  # kr_grid: [B, H, gh, gw, n_reg, D] (pre-rotated by anchor RoPE)
         torch.Tensor,  # vr_grid: [B, H, gh, gw, n_reg, D]
         torch.Tensor,  # gy_centers: [gh]
         torch.Tensor,  # gx_centers: [gw]
@@ -132,7 +130,6 @@ if HAS_TRITON:
     @triton.jit
     def _win3d_clamped_gridreg_fwd_kernel(
         q_rot_ptr,
-        q_reg_ptr,
         k_rot_ptr,
         v_p_ptr,
         k_reg_grid_ptr,
@@ -173,10 +170,14 @@ if HAS_TRITON:
         head_dim: tl.constexpr,
         bilinear: tl.constexpr,
     ):
-        """Fused 3D clamped-window + bilinear grid-register online-softmax attention.
+        """Fused 3D clamped-window + Exact-RoPE 4-anchor log2(w) online-softmax attention.
 
-        When ``bt > 1`` (3D video chunks), ``bt`` frames of a compact ``bh x bw`` spatial
-        tile share one CTA and reuse the same loaded K/V stream across all temporal slices.
+        ``k_reg_grid_ptr`` stores register keys pre-rotated by exact anchor spatial RoPE
+        coordinates ``(0, cy_anchor[g], cx_anchor[g])``, so patch queries reuse ``q_rot``
+        directly without a separate ``q_reg`` buffer. Each query attends to up to 4
+        surrounding anchors as independent softmax keys weighted by ``+log2(w_a)`` where
+        ``w_a`` uses C^1 smoothstep weights (``3u^2 - 2u^3``) when ``bilinear=True`` or
+        exact nearest-anchor selection when ``bilinear=False``.
         """
         pid_tile = tl.program_id(0)
         pid_bh = tl.program_id(1)
@@ -208,85 +209,114 @@ if HAS_TRITON:
         g_base = tl.multiple_of(pid_bh * stride_gh, 64)
         o_base = tl.multiple_of(pid_bh * stride_oh, 64)
 
-        # Load q_reg first and consume it before loading q_rot to halve live Q register pressure.
-        q_reg = tl.load(
-            q_reg_ptr + q_base + q_idx[:, None] * stride_qn_a + offs_d[None, :] * stride_qd,
-            mask=q_valid[:, None],
-            other=0.0,
-        )
-
-        # Tile-center lookup into the coarse [gh, gw, n_reg, head_dim] grid-register table.
-        cy_tile = (ty * bh + 0.5 * (bh - 1)).to(tl.float32)
-        cx_tile = (tx * bw + 0.5 * (bw - 1)).to(tl.float32)
-        c0_y = tl.load(gy_centers_ptr + 0)
-        c1_y = tl.load(gy_centers_ptr + tl.maximum(gh - 1, 0))
-        c0_x = tl.load(gx_centers_ptr + 0)
-        c1_x = tl.load(gx_centers_ptr + tl.maximum(gw - 1, 0))
-        gh_m1 = (gh - 1) * 1.0
-        gw_m1 = (gw - 1) * 1.0
-        uy = tl.where(
-            gh > 1,
-            tl.minimum(tl.maximum((cy_tile - c0_y) / tl.maximum(c1_y - c0_y, 1e-5) * gh_m1, 0.0), gh_m1),
-            0.0,
-        )
-        ux = tl.where(
-            gw > 1,
-            tl.minimum(tl.maximum((cx_tile - c0_x) / tl.maximum(c1_x - c0_x, 1e-5) * gw_m1, 0.0), gw_m1),
-            0.0,
-        )
-
-        offs_r = tl.arange(0, 16)
-        r_valid = offs_r < n_reg
-        reg_inner = offs_r[:, None] * stride_gr + offs_d[None, :] * stride_gd
-        if bilinear:
-            gy0 = tl.minimum(tl.floor(uy).to(tl.int32), tl.maximum(gh - 1, 0))
-            gx0 = tl.minimum(tl.floor(ux).to(tl.int32), tl.maximum(gw - 1, 0))
-            gy1 = tl.minimum(gy0 + 1, gh - 1)
-            gx1 = tl.minimum(gx0 + 1, gw - 1)
-            wy = uy - gy0.to(tl.float32)
-            wx = ux - gx0.to(tl.float32)
-            w00 = (1.0 - wy) * (1.0 - wx)
-            w01 = (1.0 - wy) * wx
-            w10 = wy * (1.0 - wx)
-            w11 = wy * wx
-            o00 = g_base + gy0 * stride_ggy + gx0 * stride_ggx + reg_inner
-            o01 = g_base + gy0 * stride_ggy + gx1 * stride_ggx + reg_inner
-            o10 = g_base + gy1 * stride_ggy + gx0 * stride_ggx + reg_inner
-            o11 = g_base + gy1 * stride_ggy + gx1 * stride_ggx + reg_inner
-            kr = (
-                w00 * tl.load(k_reg_grid_ptr + o00, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w01 * tl.load(k_reg_grid_ptr + o01, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w10 * tl.load(k_reg_grid_ptr + o10, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w11 * tl.load(k_reg_grid_ptr + o11, mask=r_valid[:, None], other=0.0).to(tl.float32)
-            ).to(q_reg.dtype)
-            vr = (
-                w00 * tl.load(v_reg_grid_ptr + o00, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w01 * tl.load(v_reg_grid_ptr + o01, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w10 * tl.load(v_reg_grid_ptr + o10, mask=r_valid[:, None], other=0.0).to(tl.float32)
-                + w11 * tl.load(v_reg_grid_ptr + o11, mask=r_valid[:, None], other=0.0).to(tl.float32)
-            ).to(q_reg.dtype)
-        else:
-            gy = tl.minimum(tl.maximum(tl.floor(uy + 0.5).to(tl.int32), 0), gh - 1)
-            gx = tl.minimum(tl.maximum(tl.floor(ux + 0.5).to(tl.int32), 0), gw - 1)
-            og = g_base + gy * stride_ggy + gx * stride_ggx + reg_inner
-            kr = tl.load(k_reg_grid_ptr + og, mask=r_valid[:, None], other=0.0)
-            vr = tl.load(v_reg_grid_ptr + og, mask=r_valid[:, None], other=0.0)
-
-        # Register-sink contribution (initialized into online-softmax state in log2 domain).
-        qk_r = tl.dot(q_reg, tl.trans(kr)).to(tl.float32) * sm_scale_log2
-        qk_r = tl.where(r_valid[None, :], qk_r, -float("inf"))
-        m_i = tl.max(qk_r, axis=1)
-        p_r = tl.math.exp2(qk_r - m_i[:, None])
-        l_i = tl.sum(p_r, axis=1)
-        acc = tl.dot(p_r.to(vr.dtype), vr).to(tl.float32)
-
-        # Load q_rot and pre-scale once by sm_scale_log2 so the inner loop skips per-step scaling.
+        # Load q_rot once and pre-scale by sm_scale_log2 for both register and patch dots.
         q_rot = tl.load(
             q_rot_ptr + q_base + q_idx[:, None] * stride_qn_a + offs_d[None, :] * stride_qd,
             mask=q_valid[:, None],
             other=0.0,
         )
         q_rot = (q_rot.to(tl.float32) * sm_scale_log2).to(q_rot.dtype)
+
+        # Find tight CTA anchor bounding box [gy_lo, gy_hi] x [gx_lo, gx_hi] via scalar searchsorted.
+        y_min = (ty * bh).to(tl.float32)
+        y_max = tl.minimum((ty + 1) * bh - 1, h_lat - 1).to(tl.float32)
+        x_min = (tx * bw).to(tl.float32)
+        x_max = tl.minimum((tx + 1) * bw - 1, w_lat - 1).to(tl.float32)
+
+        sy_lo = tl.zeros([], dtype=tl.int32)
+        sy_hi = tl.zeros([], dtype=tl.int32)
+        for idx in range(0, gh):
+            c_val = tl.load(gy_centers_ptr + idx)
+            sy_lo += tl.where(y_min > c_val, 1, 0)
+            sy_hi += tl.where(y_max > c_val, 1, 0)
+        gy_lo = tl.minimum(tl.maximum(sy_lo - 1, 0), tl.maximum(gh - 1, 0))
+        gy_hi = tl.minimum(sy_hi, tl.maximum(gh - 1, 0))
+
+        sx_lo = tl.zeros([], dtype=tl.int32)
+        sx_hi = tl.zeros([], dtype=tl.int32)
+        for idx in range(0, gw):
+            c_val = tl.load(gx_centers_ptr + idx)
+            sx_lo += tl.where(x_min > c_val, 1, 0)
+            sx_hi += tl.where(x_max > c_val, 1, 0)
+        gx_lo = tl.minimum(tl.maximum(sx_lo - 1, 0), tl.maximum(gw - 1, 0))
+        gx_hi = tl.minimum(sx_hi, tl.maximum(gw - 1, 0))
+
+        # Exact per-query searchsorted over the tight bounding box -> (iy0, iy1, wy0, wy1) & (ix0, ix1, wx0, wx1).
+        qy_f = qy.to(tl.float32)
+        qx_f = qx.to(tl.float32)
+        sy_q = tl.full([bt * bh * bw], gy_lo, dtype=tl.int32)
+        for idx in range(gy_lo, gy_hi + 1):
+            c_val = tl.load(gy_centers_ptr + idx)
+            sy_q = tl.where(qy_f > c_val, idx + 1, sy_q)
+        iy1 = tl.minimum(tl.maximum(sy_q, 1), tl.maximum(gh - 1, 0))
+        iy0 = tl.maximum(iy1 - 1, 0)
+        c0_y = tl.load(gy_centers_ptr + iy0)
+        c1_y = tl.load(gy_centers_ptr + iy1)
+        uy = tl.where(
+            gh > 1,
+            tl.minimum(tl.maximum((qy_f - c0_y) / tl.maximum(c1_y - c0_y, 1e-6), 0.0), 1.0),
+            0.0,
+        )
+        if bilinear:
+            uy = uy * uy * (3.0 - 2.0 * uy)
+            wy1 = tl.where(gh > 1, uy, 0.0)
+            wy0 = 1.0 - wy1
+        else:
+            pick1_y = (gh > 1) & (uy >= 0.5)
+            wy1 = tl.where(pick1_y, 1.0, 0.0)
+            wy0 = 1.0 - wy1
+
+        sx_q = tl.full([bt * bh * bw], gx_lo, dtype=tl.int32)
+        for idx in range(gx_lo, gx_hi + 1):
+            c_val = tl.load(gx_centers_ptr + idx)
+            sx_q = tl.where(qx_f > c_val, idx + 1, sx_q)
+        ix1 = tl.minimum(tl.maximum(sx_q, 1), tl.maximum(gw - 1, 0))
+        ix0 = tl.maximum(ix1 - 1, 0)
+        c0_x = tl.load(gx_centers_ptr + ix0)
+        c1_x = tl.load(gx_centers_ptr + ix1)
+        ux = tl.where(
+            gw > 1,
+            tl.minimum(tl.maximum((qx_f - c0_x) / tl.maximum(c1_x - c0_x, 1e-6), 0.0), 1.0),
+            0.0,
+        )
+        if bilinear:
+            ux = ux * ux * (3.0 - 2.0 * ux)
+            wx1 = tl.where(gw > 1, ux, 0.0)
+            wx0 = 1.0 - wx1
+        else:
+            pick1_x = (gw > 1) & (ux >= 0.5)
+            wx1 = tl.where(pick1_x, 1.0, 0.0)
+            wx0 = 1.0 - wx1
+
+        # Exact-RoPE 4-anchor log2(w) register-sink initialization into online-softmax state.
+        offs_r = tl.arange(0, 16)
+        r_valid = offs_r < n_reg
+        reg_inner = offs_r[:, None] * stride_gr + offs_d[None, :] * stride_gd
+
+        m_i = tl.full([bt * bh * bw], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([bt * bh * bw], dtype=tl.float32)
+        acc = tl.zeros([bt * bh * bw, head_dim], dtype=tl.float32)
+
+        for ay in range(gy_lo, gy_hi + 1):
+            w_y = tl.where(ay == iy0, wy0, 0.0) + tl.where((ay == iy1) & (iy1 != iy0), wy1, 0.0)
+            for ax in range(gx_lo, gx_hi + 1):
+                w_x = tl.where(ax == ix0, wx0, 0.0) + tl.where((ax == ix1) & (ix1 != ix0), wx1, 0.0)
+                w_a = w_y * w_x
+                oa = g_base + ay * stride_ggy + ax * stride_ggx + reg_inner
+                kr_a = tl.load(k_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
+                vr_a = tl.load(v_reg_grid_ptr + oa, mask=r_valid[:, None], other=0.0)
+
+                qk_a = tl.dot(q_rot, tl.trans(kr_a)).to(tl.float32)
+                log2_w = tl.math.log2(tl.maximum(w_a, 1e-12))
+                valid_a = r_valid[None, :] & (w_a[:, None] > 1e-12)
+                qk_a = tl.where(valid_a, qk_a + log2_w[:, None], -float("inf"))
+
+                m_new = tl.maximum(m_i, tl.max(qk_a, axis=1))
+                alpha = tl.where(m_new > -1e30, tl.math.exp2(m_i - m_new), 0.0)
+                p_a = tl.where(valid_a, tl.math.exp2(qk_a - m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p_a, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p_a.to(vr_a.dtype), vr_a).to(tl.float32)
+                m_i = m_new
 
         # Clamped exact-cardinality [y0_q, y0_q + win_w) x [x0_q, x0_q + win_w) box per query.
         half_lo: tl.constexpr = (win_w - 1) // 2
@@ -357,7 +387,6 @@ if HAS_TRITON:
 
 def _triton_inputs_supported(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -376,7 +405,6 @@ def _triton_inputs_supported(
         return False
     if (
         qp_rot.stride(-1) != 1
-        or qp_reg.stride(-1) != 1
         or kp_rot.stride(-1) != 1
         or vp.stride(-1) != 1
         or kr_grid.stride(-1) != 1
@@ -387,8 +415,7 @@ def _triton_inputs_supported(
         return False
     # Current kernel flattens (batch, head) via pid_bh * stride_h and relies on 64-elem alignment hints.
     if (
-        qp_rot.stride() != qp_reg.stride()
-        or kp_rot.stride() != vp.stride()
+        kp_rot.stride() != vp.stride()
         or kr_grid.stride() != vr_grid.stride()
         or qp_rot.shape[0] != 1
         or qp_rot.stride(1) % 64 != 0
@@ -403,7 +430,6 @@ def _triton_inputs_supported(
 
 def _launch_triton_win3d(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -426,7 +452,6 @@ def _launch_triton_win3d(
     grid = (triton.cdiv(t_lat, bt) * triton.cdiv(h_lat, bh) * triton.cdiv(w_lat, bw), batch_size * num_heads)
     _win3d_clamped_gridreg_fwd_kernel[grid](
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -480,7 +505,6 @@ def make_triton_win3d_backend(
 
     def _forward(
         qp_rot: torch.Tensor,
-        qp_reg: torch.Tensor,
         kp_rot: torch.Tensor,
         vp: torch.Tensor,
         kr_grid: torch.Tensor,
@@ -493,12 +517,11 @@ def make_triton_win3d_backend(
         win_w: int,
         bilinear: bool,
     ) -> torch.Tensor | None:
-        if not _triton_inputs_supported(qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid):
+        if not _triton_inputs_supported(qp_rot, kp_rot, vp, kr_grid, vr_grid):
             return None
         out = torch.empty_like(qp_rot)
         _launch_triton_win3d(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -518,7 +541,6 @@ def make_triton_win3d_backend(
 
     def _forward_into(
         qp_rot: torch.Tensor,
-        qp_reg: torch.Tensor,
         kp_rot: torch.Tensor,
         vp: torch.Tensor,
         kr_grid: torch.Tensor,
@@ -532,11 +554,10 @@ def make_triton_win3d_backend(
         win_w: int,
         bilinear: bool,
     ) -> bool:
-        if not _triton_inputs_supported(qp_rot, qp_reg, kp_rot, vp, kr_grid, vr_grid, out=out_bnhd):
+        if not _triton_inputs_supported(qp_rot, kp_rot, vp, kr_grid, vr_grid, out=out_bnhd):
             return False
         _launch_triton_win3d(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -563,9 +584,71 @@ def make_triton_win3d_backend(
     )
 
 
+def _anchor_weights_1d(
+    coords: torch.Tensor,
+    centers: torch.Tensor,
+    *,
+    bilinear: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return exact per-coordinate ``(i0, i1, w0, w1)`` using searchsorted + smoothstep."""
+    n = centers.numel()
+    if n <= 1:
+        z = torch.zeros_like(coords, dtype=torch.long)
+        return z, z, torch.ones_like(coords, dtype=torch.float32), torch.zeros_like(coords, dtype=torch.float32)
+    i1 = torch.searchsorted(centers, coords).clamp(1, n - 1)
+    i0 = i1 - 1
+    c0 = centers[i0]
+    c1 = centers[i1]
+    u = ((coords - c0) / (c1 - c0).clamp(min=1e-6)).clamp(0.0, 1.0)
+    if bilinear:
+        u = u * u * (3.0 - 2.0 * u)
+        return i0, i1, 1.0 - u, u
+    pick1 = (u >= 0.5).to(torch.float32)
+    return i0, i1, 1.0 - pick1, pick1
+
+
+def _pack_4anchor_indices_and_logw(
+    iy0: torch.Tensor,
+    iy1: torch.Tensor,
+    wy0: torch.Tensor,
+    wy1: torch.Tensor,
+    ix0: torch.Tensor,
+    ix1: torch.Tensor,
+    wx0: torch.Tensor,
+    wx1: torch.Tensor,
+    gw: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build deduplicated 4-anchor flat indices ``[..., 4]`` and ``log(w)`` biases ``[..., 4]``."""
+    g00 = iy0 * gw + ix0
+    g01 = iy0 * gw + ix1
+    g10 = iy1 * gw + ix0
+    g11 = iy1 * gw + ix1
+    w00 = wy0 * wx0
+    w01 = wy0 * wx1
+    w10 = wy1 * wx0
+    w11 = wy1 * wx1
+
+    same_y = iy0 == iy1
+    w00 = torch.where(same_y, w00 + w10, w00)
+    w01 = torch.where(same_y, w01 + w11, w01)
+    w10 = torch.where(same_y, torch.zeros_like(w10), w10)
+    w11 = torch.where(same_y, torch.zeros_like(w11), w11)
+
+    same_x = ix0 == ix1
+    w00 = torch.where(same_x, w00 + w01, w00)
+    w10 = torch.where(same_x, w10 + w11, w10)
+    w01 = torch.where(same_x, torch.zeros_like(w01), w01)
+    w11 = torch.where(same_x, torch.zeros_like(w11), w11)
+
+    g_all = torch.stack([g00, g01, g10, g11], dim=-1)
+    w_all = torch.stack([w00, w01, w10, w11], dim=-1)
+    eps_w = 1e-12
+    log_w = torch.where(w_all > eps_w, torch.log(w_all.clamp(min=eps_w)), torch.full_like(w_all, float("-inf")))
+    return g_all, log_w
+
+
 def win3d_clamped_gridreg_reference(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -578,16 +661,10 @@ def win3d_clamped_gridreg_reference(
     w_lat: int,
     win_w: int,
     bilinear: bool,
-    tile_bh: int | None = None,
-    tile_bw: int | None = None,
 ) -> torch.Tensor:
     """Exact PyTorch FP32-accumulated reference matching ``_win3d_clamped_gridreg_fwd_kernel``."""
-    if tile_bh is None:
-        tile_bh = 4 if t_lat > 1 else 8
-    if tile_bw is None:
-        tile_bw = 4 if t_lat > 1 else 8
     batch_size, num_heads, n_p, head_dim = qp_rot.shape
-    gh, gw = kr_grid.shape[2], kr_grid.shape[3]
+    gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
     sm_scale = 1.0 / math.sqrt(head_dim)
     half_lo = (win_w - 1) // 2
     max_y0 = max(0, h_lat - win_w)
@@ -604,12 +681,10 @@ def win3d_clamped_gridreg_reference(
     ky_grid = yy.view(1, h_lat, 1).expand(t_lat, h_lat, w_lat).reshape(n_p)
     kx_grid = xx.view(1, 1, w_lat).expand(t_lat, h_lat, w_lat).reshape(n_p)
 
-    qy_grid = ky_grid
-    qx_grid = kx_grid
-    y0_q = y0_all[qy_grid]
-    y1_q = y1_all[qy_grid]
-    x0_q = x0_all[qx_grid]
-    x1_q = x1_all[qx_grid]
+    y0_q = y0_all[ky_grid]
+    y1_q = y1_all[ky_grid]
+    x0_q = x0_all[kx_grid]
+    x1_q = x1_all[kx_grid]
 
     allowed = (
         (ky_grid[None, :] >= y0_q[:, None])
@@ -621,62 +696,37 @@ def win3d_clamped_gridreg_reference(
     scores_pp = torch.matmul(qp_rot.float(), kp_rot.float().transpose(-1, -2)) * sm_scale
     scores_pp = scores_pp.masked_fill(~allowed[None, None, :, :], float("-inf"))
 
-    # Match the kernel's BH x BW tile-center grid-register lookup per query.
-    ty_q = qy_grid // tile_bh
-    tx_q = qx_grid // tile_bw
-    cy_tile = ty_q.float() * tile_bh + 0.5 * (tile_bh - 1)
-    cx_tile = tx_q.float() * tile_bw + 0.5 * (tile_bw - 1)
-    c0_y, c1_y = gy_centers[0].float(), gy_centers[max(gh - 1, 0)].float()
-    c0_x, c1_x = gx_centers[0].float(), gx_centers[max(gw - 1, 0)].float()
-    uy = (
-        torch.clamp((cy_tile - c0_y) / max(float((c1_y - c0_y).item()), 1e-5) * (gh - 1), 0.0, float(gh - 1))
-        if gh > 1
-        else torch.zeros_like(cy_tile)
-    )
-    ux = (
-        torch.clamp((cx_tile - c0_x) / max(float((c1_x - c0_x).item()), 1e-5) * (gw - 1), 0.0, float(gw - 1))
-        if gw > 1
-        else torch.zeros_like(cx_tile)
-    )
+    iy0, iy1, wy0, wy1 = _anchor_weights_1d(yy.float(), gy_centers.float(), bilinear=bilinear)
+    ix0, ix1, wx0, wx1 = _anchor_weights_1d(xx.float(), gx_centers.float(), bilinear=bilinear)
+    g_all, log_w = _pack_4anchor_indices_and_logw(
+        iy0[ky_grid],
+        iy1[ky_grid],
+        wy0[ky_grid],
+        wy1[ky_grid],
+        ix0[kx_grid],
+        ix1[kx_grid],
+        wx0[kx_grid],
+        wx1[kx_grid],
+        gw,
+    )  # [N_p, 4]
 
-    if bilinear:
-        gy0 = torch.clamp(torch.floor(uy).long(), 0, max(gh - 1, 0))
-        gx0 = torch.clamp(torch.floor(ux).long(), 0, max(gw - 1, 0))
-        gy1 = torch.clamp(gy0 + 1, max=gh - 1)
-        gx1 = torch.clamp(gx0 + 1, max=gw - 1)
-        wy = (uy - gy0.float()).view(1, 1, n_p, 1, 1)
-        wx = (ux - gx0.float()).view(1, 1, n_p, 1, 1)
-        kr_q = (
-            (1.0 - wy) * (1.0 - wx) * kr_grid[:, :, gy0, gx0].float()
-            + (1.0 - wy) * wx * kr_grid[:, :, gy0, gx1].float()
-            + wy * (1.0 - wx) * kr_grid[:, :, gy1, gx0].float()
-            + wy * wx * kr_grid[:, :, gy1, gx1].float()
-        ).to(qp_reg.dtype)
-        vr_q = (
-            (1.0 - wy) * (1.0 - wx) * vr_grid[:, :, gy0, gx0].float()
-            + (1.0 - wy) * wx * vr_grid[:, :, gy0, gx1].float()
-            + wy * (1.0 - wx) * vr_grid[:, :, gy1, gx0].float()
-            + wy * wx * vr_grid[:, :, gy1, gx1].float()
-        ).to(qp_reg.dtype)
-    else:
-        gy = torch.clamp(torch.floor(uy + 0.5).long(), 0, gh - 1)
-        gx = torch.clamp(torch.floor(ux + 0.5).long(), 0, gw - 1)
-        kr_q = kr_grid[:, :, gy, gx]
-        vr_q = vr_grid[:, :, gy, gx]
+    kr_flat = kr_grid.reshape(batch_size, num_heads, gh * gw, n_reg, head_dim)
+    vr_flat = vr_grid.reshape(batch_size, num_heads, gh * gw, n_reg, head_dim)
+    kr_q = kr_flat[:, :, g_all, :, :].reshape(batch_size, num_heads, n_p, 4 * n_reg, head_dim)
+    vr_q = vr_flat[:, :, g_all, :, :].reshape(batch_size, num_heads, n_p, 4 * n_reg, head_dim)
 
-    scores_pr = torch.einsum("bhnd,bhnrd->bhnr", qp_reg.float(), kr_q.float()) * sm_scale
+    log_w_rep = log_w.unsqueeze(-1).expand(n_p, 4, n_reg).reshape(1, 1, n_p, 4 * n_reg)
+    scores_pr = torch.einsum("bhnd,bhnkd->bhnk", qp_rot.float(), kr_q.float()) * sm_scale + log_w_rep
     scores = torch.cat([scores_pr, scores_pp], dim=-1)
     probs = torch.softmax(scores, dim=-1)
-    p_reg = probs[..., : kr_grid.shape[4]]
-    p_patch = probs[..., kr_grid.shape[4] :]
-    out_reg = torch.einsum("bhnr,bhnrd->bhnd", p_reg, vr_q.float())
-    out_patch = torch.matmul(p_patch, vp.float())
+    n_reg_4 = 4 * n_reg
+    out_reg = torch.einsum("bhnk,bhnkd->bhnd", probs[..., :n_reg_4], vr_q.float())
+    out_patch = torch.matmul(probs[..., n_reg_4:], vp.float())
     return (out_reg + out_patch).to(qp_rot.dtype)
 
 
 def _win3d_clamped_gridreg_tiled_fallback(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -692,7 +742,7 @@ def _win3d_clamped_gridreg_tiled_fallback(
     tile_bh: int | None = None,
     tile_bw: int | None = None,
 ) -> torch.Tensor:
-    """Memory-safe pure-PyTorch tiled fallback matching the exact clamped-window semantics.
+    """Memory-safe pure-PyTorch tiled fallback matching Exact-RoPE 4-anchor log(w) semantics.
 
     Operates one ``tile_bh x tile_bw`` spatial tile at a time across all ``t_lat`` frames,
     so peak memory stays O(t_lat * win_w^2) on any device (CPU, NPU, XPU, ROCm, or CUDA).
@@ -703,6 +753,7 @@ def _win3d_clamped_gridreg_tiled_fallback(
         tile_bw = 4 if t_lat > 1 else 8
     batch_size, num_heads, _, head_dim = qp_rot.shape
     gh, gw, n_reg = kr_grid.shape[2], kr_grid.shape[3], kr_grid.shape[4]
+    n_reg_4 = 4 * n_reg
     sm_scale = 1.0 / math.sqrt(head_dim)
     half_lo = (win_w - 1) // 2
     max_y0 = max(0, h_lat - win_w)
@@ -710,17 +761,16 @@ def _win3d_clamped_gridreg_tiled_fallback(
     device = qp_rot.device
 
     qp_rot_5d = qp_rot.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
-    qp_reg_5d = qp_reg.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
     kp_rot_5d = kp_rot.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
     vp_5d = vp.view(batch_size, num_heads, t_lat, h_lat, w_lat, head_dim)
+    kr_flat = kr_grid.reshape(batch_size, num_heads, gh * gw, n_reg, head_dim)
+    vr_flat = vr_grid.reshape(batch_size, num_heads, gh * gw, n_reg, head_dim)
     out_5d = torch.empty_like(qp_rot_5d)
 
-    c0_y = float(gy_centers[0].item())
-    c1_y = float(gy_centers[max(gh - 1, 0)].item())
-    c0_x = float(gx_centers[0].item())
-    c1_x = float(gx_centers[max(gw - 1, 0)].item())
-    span_y = max(c1_y - c0_y, 1e-5)
-    span_x = max(c1_x - c0_x, 1e-5)
+    yy = torch.arange(h_lat, device=device, dtype=torch.float32)
+    xx = torch.arange(w_lat, device=device, dtype=torch.float32)
+    iy0_all, iy1_all, wy0_all, wy1_all = _anchor_weights_1d(yy, gy_centers.float(), bilinear=bilinear)
+    ix0_all, ix1_all, wx0_all, wx1_all = _anchor_weights_1d(xx, gx_centers.float(), bilinear=bilinear)
 
     n_tiles_y = math.ceil(h_lat / tile_bh)
     n_tiles_x = math.ceil(w_lat / tile_bw)
@@ -729,8 +779,6 @@ def _win3d_clamped_gridreg_tiled_fallback(
         qy0 = ty * tile_bh
         qy1 = min(qy0 + tile_bh, h_lat)
         th = qy1 - qy0
-        cy_tile = qy0 + 0.5 * (tile_bh - 1)
-        uy = min(max((cy_tile - c0_y) / span_y * (gh - 1), 0.0), float(gh - 1)) if gh > 1 else 0.0
 
         ky0 = min(max(qy0 - half_lo, 0), max_y0)
         ky1 = min(min(max((ty + 1) * tile_bh - 1 - half_lo, 0), max_y0) + win_w, h_lat)
@@ -743,33 +791,6 @@ def _win3d_clamped_gridreg_tiled_fallback(
             qx0 = tx * tile_bw
             qx1 = min(qx0 + tile_bw, w_lat)
             tw = qx1 - qx0
-            cx_tile = qx0 + 0.5 * (tile_bw - 1)
-            ux = min(max((cx_tile - c0_x) / span_x * (gw - 1), 0.0), float(gw - 1)) if gw > 1 else 0.0
-
-            if bilinear:
-                gy0 = min(int(math.floor(uy)), max(gh - 1, 0))
-                gx0 = min(int(math.floor(ux)), max(gw - 1, 0))
-                gy1 = min(gy0 + 1, gh - 1)
-                gx1 = min(gx0 + 1, gw - 1)
-                wy = uy - gy0
-                wx = ux - gx0
-                kr = (
-                    (1.0 - wy) * (1.0 - wx) * kr_grid[:, :, gy0, gx0].float()
-                    + (1.0 - wy) * wx * kr_grid[:, :, gy0, gx1].float()
-                    + wy * (1.0 - wx) * kr_grid[:, :, gy1, gx0].float()
-                    + wy * wx * kr_grid[:, :, gy1, gx1].float()
-                ).to(qp_reg.dtype)
-                vr = (
-                    (1.0 - wy) * (1.0 - wx) * vr_grid[:, :, gy0, gx0].float()
-                    + (1.0 - wy) * wx * vr_grid[:, :, gy0, gx1].float()
-                    + wy * (1.0 - wx) * vr_grid[:, :, gy1, gx0].float()
-                    + wy * wx * vr_grid[:, :, gy1, gx1].float()
-                ).to(qp_reg.dtype)
-            else:
-                gy = min(max(int(math.floor(uy + 0.5)), 0), gh - 1)
-                gx = min(max(int(math.floor(ux + 0.5)), 0), gw - 1)
-                kr = kr_grid[:, :, gy, gx]
-                vr = vr_grid[:, :, gy, gx]
 
             kx0 = min(max(qx0 - half_lo, 0), max_x0)
             kx1 = min(min(max((tx + 1) * tile_bw - 1 - half_lo, 0), max_x0) + win_w, w_lat)
@@ -779,8 +800,8 @@ def _win3d_clamped_gridreg_tiled_fallback(
             x1_vec = torch.clamp(x0_vec + win_w, max=w_lat)
 
             # Build spatial mask [th*tw, kh*kw] and broadcast across t_lat for Q and K.
-            y_ok = (ky_vec[None, :] >= y0_vec[:, None]) & (ky_vec[None, :] < y1_vec[:, None])  # [th, kh]
-            x_ok = (kx_vec[None, :] >= x0_vec[:, None]) & (kx_vec[None, :] < x1_vec[:, None])  # [tw, kw]
+            y_ok = (ky_vec[None, :] >= y0_vec[:, None]) & (ky_vec[None, :] < y1_vec[:, None])
+            x_ok = (kx_vec[None, :] >= x0_vec[:, None]) & (kx_vec[None, :] < x1_vec[:, None])
             kh, kw = ky1 - ky0, kx1 - kx0
             sp_mask = (y_ok[:, None, :, None] & x_ok[None, :, None, :]).reshape(th * tw, kh * kw)
             full_mask = (
@@ -792,18 +813,40 @@ def _win3d_clamped_gridreg_tiled_fallback(
             q_rot_blk = qp_rot_5d[:, :, :, qy0:qy1, qx0:qx1, :].reshape(
                 batch_size, num_heads, t_lat * th * tw, head_dim
             )
-            q_reg_blk = qp_reg_5d[:, :, :, qy0:qy1, qx0:qx1, :].reshape(
-                batch_size, num_heads, t_lat * th * tw, head_dim
-            )
             k_blk = kp_rot_5d[:, :, :, ky0:ky1, kx0:kx1, :].reshape(batch_size, num_heads, t_lat * kh * kw, head_dim)
             v_blk = vp_5d[:, :, :, ky0:ky1, kx0:kx1, :].reshape(batch_size, num_heads, t_lat * kh * kw, head_dim)
 
-            scores_pr = torch.matmul(q_reg_blk.float(), kr.float().transpose(-1, -2)) * sm_scale
+            # Per-spatial-pixel 4-anchor gather and log(w) bias broadcast across t_lat.
+            gy_sub = qy_vec[:, None].expand(th, tw).reshape(th * tw)
+            gx_sub = qx_vec[None, :].expand(th, tw).reshape(th * tw)
+            g_sub, log_w_sub = _pack_4anchor_indices_and_logw(
+                iy0_all[gy_sub],
+                iy1_all[gy_sub],
+                wy0_all[gy_sub],
+                wy1_all[gy_sub],
+                ix0_all[gx_sub],
+                ix1_all[gx_sub],
+                wx0_all[gx_sub],
+                wx1_all[gx_sub],
+                gw,
+            )  # [th*tw, 4]
+            kr_sub = kr_flat[:, :, g_sub, :, :].reshape(batch_size, num_heads, th * tw, n_reg_4, head_dim)
+            vr_sub = vr_flat[:, :, g_sub, :, :].reshape(batch_size, num_heads, th * tw, n_reg_4, head_dim)
+            log_w_rep = log_w_sub.unsqueeze(-1).expand(th * tw, 4, n_reg).reshape(1, 1, 1, th * tw, n_reg_4)
+
+            q_t_sp = q_rot_blk.view(batch_size, num_heads, t_lat, th * tw, head_dim)
+            scores_pr = (
+                torch.einsum("bhtsd,bhskd->bhtsk", q_t_sp.float(), kr_sub.float()) * sm_scale + log_w_rep
+            ).reshape(batch_size, num_heads, t_lat * th * tw, n_reg_4)
             scores_pp = torch.matmul(q_rot_blk.float(), k_blk.float().transpose(-1, -2)) * sm_scale
             scores_pp = scores_pp.masked_fill(~full_mask[None, None, :, :], float("-inf"))
 
             probs = torch.softmax(torch.cat([scores_pr, scores_pp], dim=-1), dim=-1)
-            out_blk = torch.matmul(probs[..., :n_reg], vr.float()) + torch.matmul(probs[..., n_reg:], v_blk.float())
+            p_reg = probs[..., :n_reg_4].view(batch_size, num_heads, t_lat, th * tw, n_reg_4)
+            out_reg = torch.einsum("bhtsk,bhskd->bhtsd", p_reg, vr_sub.float()).reshape(
+                batch_size, num_heads, t_lat * th * tw, head_dim
+            )
+            out_blk = out_reg + torch.matmul(probs[..., n_reg_4:], v_blk.float())
             out_5d[:, :, :, qy0:qy1, qx0:qx1, :] = out_blk.to(qp_rot.dtype).view(
                 batch_size, num_heads, t_lat, th, tw, head_dim
             )
@@ -813,7 +856,6 @@ def _win3d_clamped_gridreg_tiled_fallback(
 
 def win3d_clamped_gridreg_fallback(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -831,7 +873,6 @@ def win3d_clamped_gridreg_fallback(
     if n_p <= _DENSE_REFERENCE_MAX_TOKENS:
         return win3d_clamped_gridreg_reference(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -846,7 +887,6 @@ def win3d_clamped_gridreg_fallback(
         )
     return _win3d_clamped_gridreg_tiled_fallback(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -957,7 +997,6 @@ def has_accelerated_win3d_attention_backend(device: torch.device) -> bool:
 
 def win3d_clamped_gridreg_attn(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -978,7 +1017,6 @@ def win3d_clamped_gridreg_attn(
             continue
         out = backend.forward(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -995,7 +1033,6 @@ def win3d_clamped_gridreg_attn(
             return out
     return win3d_clamped_gridreg_fallback(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -1012,7 +1049,6 @@ def win3d_clamped_gridreg_attn(
 
 def win3d_clamped_gridreg_attn_into(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -1034,7 +1070,6 @@ def win3d_clamped_gridreg_attn_into(
             continue
         if backend.forward_into is not None and backend.forward_into(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -1051,7 +1086,6 @@ def win3d_clamped_gridreg_attn_into(
             return
         out = backend.forward(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -1069,7 +1103,6 @@ def win3d_clamped_gridreg_attn_into(
             return
     out = win3d_clamped_gridreg_fallback(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -1088,7 +1121,6 @@ def win3d_clamped_gridreg_attn_into(
 @torch.library.custom_op("vllm_omni::minimax_h3_win3d_clamped_gridreg", mutates_args=())
 def win3d_clamped_gridreg_op(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,
@@ -1101,10 +1133,9 @@ def win3d_clamped_gridreg_op(
     win_w: int,
     bilinear: bool,
 ) -> torch.Tensor:
-    """Compile-friendly custom op dispatching 3D clamped-window + grid-register attention."""
+    """Compile-friendly custom op dispatching 3D clamped-window + Exact-RoPE 4-anchor attention."""
     return win3d_clamped_gridreg_attn(
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kr_grid,
@@ -1122,7 +1153,6 @@ def win3d_clamped_gridreg_op(
 @win3d_clamped_gridreg_op.register_fake
 def _win3d_clamped_gridreg_fake(
     qp_rot: torch.Tensor,
-    qp_reg: torch.Tensor,
     kp_rot: torch.Tensor,
     vp: torch.Tensor,
     kr_grid: torch.Tensor,

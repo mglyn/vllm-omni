@@ -13,9 +13,11 @@ overlapping tile compute while preserving near-lossless visual fidelity:
   1. Stride-matched FP32 spatial RoPE (step = 2/16) preserves local relative phase.
   2. Exact-cardinality clamped WxW sliding window attention gives every interior and
      border patch an identical WxW spatial receptive field (default 16x16 = 256 keys).
-  3. Axis-selective spatially-anchored Grid Registers preserve in-distribution temporal
-     RoPE while anchoring spatial register context to local 16x16 regions with smooth
-     bilinear interpolation inside a fused online-softmax Triton kernel.
+  3. Exact-RoPE spatially-anchored Grid Registers (default grid_stride=12) rotate
+     each anchor's register keys by exact anchor coordinates ``(0, cy_anchor[g], cx_anchor[g])``
+     so patches reuse ``qp_rot`` directly (no separate ``qp_reg``) and attend to up to 4
+     surrounding anchors as independent softmax keys biased by C^1 smoothstep ``+log(w_a)``.
+     This eliminates both anchor-midpoint seams and moving-object jelly/smear.
   4. Multi-GPU parallel_tiling partitions the latent frame across an aspect-aware
      2D spatial grid (P_h x P_w = sp_size, e.g. 1x2/2x1 on 2 GPUs, 2x2 on 4 GPUs,
      2x4/4x2 on 8 GPUs) with a narrow seam halo (default 4 latent tokens = 64px),
@@ -64,7 +66,7 @@ class WindowRegisterConfig:
     """Configuration for opt-in shift-equivariant window-register MiniMax-H3 video VAE decode."""
 
     window_size: int = 16
-    grid_stride: int = 16
+    grid_stride: int = 12
     bilinear: bool = True
     halo_lat: int = 4
     compile_blocks: bool = False
@@ -85,10 +87,7 @@ if HAS_TRITON:
         qkv_ptr,
         cos_full_ptr,
         sin_full_ptr,
-        cos_qreg_ptr,
-        sin_qreg_ptr,
         qp_rot_ptr,
-        qp_reg_ptr,
         kp_rot_ptr,
         vp_ptr,
         kp_norm_ptr,
@@ -110,7 +109,7 @@ if HAS_TRITON:
         pass_pow2: tl.constexpr,
         has_pass: tl.constexpr,
     ):
-        """Fused QK unit-RMSNorm + full/qreg half-split RoPE + [B,N,H,D]->[B,H,N,D] layout split."""
+        """Fused QK unit-RMSNorm + full 3D half-split RoPE + [B,N,H,D]->[B,H,N,D] layout split."""
         pid_n = tl.program_id(0)
         pid_h = tl.program_id(1)
         offs_n = pid_n * block_n + tl.arange(0, block_n)
@@ -177,28 +176,12 @@ if HAS_TRITON:
         tl.store(kp_rot_ptr + base_out + offs_r[None, :], (k1 * cf1 - k2 * sf1).to(out_ty), mask=mr)
         tl.store(kp_rot_ptr + base_out + (rot_half + offs_r[None, :]), (k2 * cf2 + k1 * sf2).to(out_ty), mask=mr)
 
-        cr1 = tl.load(cos_qreg_ptr + base_cos + offs_r[None, :], mask=mr, other=1.0).to(out_ty).to(tl.float32)
-        cr2 = (
-            tl.load(cos_qreg_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=1.0)
-            .to(out_ty)
-            .to(tl.float32)
-        )
-        sr1 = tl.load(sin_qreg_ptr + base_cos + offs_r[None, :], mask=mr, other=0.0).to(out_ty).to(tl.float32)
-        sr2 = (
-            tl.load(sin_qreg_ptr + base_cos + (rot_half + offs_r[None, :]), mask=mr, other=0.0)
-            .to(out_ty)
-            .to(tl.float32)
-        )
-        tl.store(qp_reg_ptr + base_out + offs_r[None, :], (q1 * cr1 - q2 * sr1).to(out_ty), mask=mr)
-        tl.store(qp_reg_ptr + base_out + (rot_half + offs_r[None, :]), (q2 * cr2 + q1 * sr2).to(out_ty), mask=mr)
-
         if has_pass:
             rot_dim = 2 * rot_half
             q_pass = (qp_raw * q_rstd).to(out_ty)
             k_pass = (kp_raw * k_rstd).to(out_ty)
             tl.store(kp_norm_ptr + base_kn + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
             tl.store(qp_rot_ptr + base_out + (rot_dim + offs_p[None, :]), q_pass, mask=mp)
-            tl.store(qp_reg_ptr + base_out + (rot_dim + offs_p[None, :]), q_pass, mask=mp)
             tl.store(kp_rot_ptr + base_out + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
 
         # Copy V directly into [B, H, N_p, D] coalesced layout.
@@ -209,6 +192,8 @@ if HAS_TRITON:
     @triton.jit
     def _qkv_reg_norm_grid_kernel(
         qkv_reg_ptr,
+        cos_anc_ptr,
+        sin_anc_ptr,
         qr_sdpa_ptr,
         kr_grid_ptr,
         vr_grid_ptr,
@@ -216,6 +201,7 @@ if HAS_TRITON:
         v_sdpa_ptr,
         stride_qkv_n,
         stride_qkv_h,
+        stride_anc_g,
         stride_qr_g,
         stride_qr_h,
         stride_qr_r,
@@ -231,8 +217,13 @@ if HAS_TRITON:
         eps_k,
         r_pow2: tl.constexpr,
         head_dim: tl.constexpr,
+        rot_half: tl.constexpr,
+        rot_pow2: tl.constexpr,
+        pass_dim: tl.constexpr,
+        pass_pow2: tl.constexpr,
+        has_pass: tl.constexpr,
     ):
-        """Fuse register Q/K unit-RMSNorm, grid layout pack, and SDPA tail fill in one launch."""
+        """Fuse register Q/K unit-RMSNorm, anchor-RoPE kr_grid pack, and unrotated SDPA tail fill."""
         pid_g = tl.program_id(0)
         pid_h = tl.program_id(1)
         offs_r = tl.arange(0, r_pow2)
@@ -243,29 +234,70 @@ if HAS_TRITON:
         tok_idx = pid_g * n_s + offs_r
         base_qkv = tok_idx[:, None] * stride_qkv_n + pid_h * stride_qkv_h
         q_raw = tl.load(qkv_reg_ptr + base_qkv + offs_d[None, :], mask=m, other=0.0).to(tl.float32)
-        k_raw = tl.load(qkv_reg_ptr + base_qkv + (head_dim + offs_d[None, :]), mask=m, other=0.0).to(tl.float32)
         v_raw = tl.load(qkv_reg_ptr + base_qkv + (2 * head_dim + offs_d[None, :]), mask=m, other=0.0)
 
         out_ty = qr_sdpa_ptr.dtype.element_ty
         q_rstd = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1) / head_dim + eps_q)[:, None]
-        k_rstd = tl.rsqrt(tl.sum(k_raw * k_raw, axis=1) / head_dim + eps_k)[:, None]
         q_norm = (q_raw * q_rstd).to(out_ty)
-        k_norm = (k_raw * k_rstd).to(out_ty)
 
         tl.store(
             qr_sdpa_ptr + pid_g * stride_qr_g + pid_h * stride_qr_h + offs_r[:, None] * stride_qr_r + offs_d[None, :],
             q_norm,
             mask=m,
         )
-        gr_offs = pid_h * stride_gr_h + pid_g * stride_gr_g + offs_r[:, None] * stride_gr_r + offs_d[None, :]
-        tl.store(kr_grid_ptr + gr_offs, k_norm, mask=m)
-        tl.store(vr_grid_ptr + gr_offs, v_raw, mask=m)
+        gr_base = pid_h * stride_gr_h + pid_g * stride_gr_g + offs_r[:, None] * stride_gr_r
+        sdpa_base = pid_g * stride_ks_g + pid_h * stride_ks_h + (n_box + offs_r[:, None]) * stride_ks_n
+        tl.store(vr_grid_ptr + gr_base + offs_d[None, :], v_raw, mask=m)
+        tl.store(v_sdpa_ptr + sdpa_base + offs_d[None, :], v_raw, mask=m)
 
-        sdpa_offs = (
-            pid_g * stride_ks_g + pid_h * stride_ks_h + (n_box + offs_r[:, None]) * stride_ks_n + offs_d[None, :]
+        # Normalize K and write unrotated K to k_sdpa + exact anchor-RoPE K to kr_grid.
+        offs_rot = tl.arange(0, rot_pow2)
+        rot_valid = offs_rot < rot_half
+        mr = r_valid[:, None] & rot_valid[None, :]
+        k1_raw = tl.load(qkv_reg_ptr + base_qkv + (head_dim + offs_rot[None, :]), mask=mr, other=0.0).to(tl.float32)
+        k2_raw = tl.load(qkv_reg_ptr + base_qkv + (head_dim + rot_half + offs_rot[None, :]), mask=mr, other=0.0).to(
+            tl.float32
         )
-        tl.store(k_sdpa_ptr + sdpa_offs, k_norm, mask=m)
-        tl.store(v_sdpa_ptr + sdpa_offs, v_raw, mask=m)
+        k_ss = tl.sum(k1_raw * k1_raw, axis=1) + tl.sum(k2_raw * k2_raw, axis=1)
+
+        if has_pass:
+            offs_p = tl.arange(0, pass_pow2)
+            p_valid = offs_p < pass_dim
+            mp = r_valid[:, None] & p_valid[None, :]
+            rot_dim = 2 * rot_half
+            kp_raw = tl.load(qkv_reg_ptr + base_qkv + (head_dim + rot_dim + offs_p[None, :]), mask=mp, other=0.0).to(
+                tl.float32
+            )
+            k_ss += tl.sum(kp_raw * kp_raw, axis=1)
+
+        k_rstd = tl.rsqrt(k_ss / head_dim + eps_k)[:, None]
+        k1 = (k1_raw * k_rstd).to(out_ty).to(tl.float32)
+        k2 = (k2_raw * k_rstd).to(out_ty).to(tl.float32)
+
+        tl.store(k_sdpa_ptr + sdpa_base + offs_rot[None, :], k1.to(out_ty), mask=mr)
+        tl.store(k_sdpa_ptr + sdpa_base + (rot_half + offs_rot[None, :]), k2.to(out_ty), mask=mr)
+
+        anc_base = pid_g * stride_anc_g
+        ca1 = tl.load(cos_anc_ptr + anc_base + offs_rot, mask=rot_valid, other=1.0).to(out_ty).to(tl.float32)[None, :]
+        ca2 = (
+            tl.load(cos_anc_ptr + anc_base + (rot_half + offs_rot), mask=rot_valid, other=1.0)
+            .to(out_ty)
+            .to(tl.float32)[None, :]
+        )
+        sa1 = tl.load(sin_anc_ptr + anc_base + offs_rot, mask=rot_valid, other=0.0).to(out_ty).to(tl.float32)[None, :]
+        sa2 = (
+            tl.load(sin_anc_ptr + anc_base + (rot_half + offs_rot), mask=rot_valid, other=0.0)
+            .to(out_ty)
+            .to(tl.float32)[None, :]
+        )
+        tl.store(kr_grid_ptr + gr_base + offs_rot[None, :], (k1 * ca1 - k2 * sa1).to(out_ty), mask=mr)
+        tl.store(kr_grid_ptr + gr_base + (rot_half + offs_rot[None, :]), (k2 * ca2 + k1 * sa2).to(out_ty), mask=mr)
+
+        if has_pass:
+            rot_dim = 2 * rot_half
+            k_pass = (kp_raw * k_rstd).to(out_ty)
+            tl.store(k_sdpa_ptr + sdpa_base + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
+            tl.store(kr_grid_ptr + gr_base + (rot_dim + offs_p[None, :]), k_pass, mask=mp)
 
     @triton.jit
     def _reg_box_gather_rope_kernel(
@@ -393,14 +425,12 @@ def _try_fused_qkv_patch_prep(
     qkv: torch.Tensor,
     cos_full_2d: torch.Tensor,
     sin_full_2d: torch.Tensor,
-    cos_qreg_2d: torch.Tensor,
-    sin_qreg_2d: torch.Tensor,
     *,
     n_p: int,
     eps_q: float,
     eps_k: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Fused QK unit-RMSNorm + full/qreg RoPE + BHND transpose for patch tokens."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fused QK unit-RMSNorm + full 3D RoPE + BHND transpose for patch tokens."""
     if (
         not HAS_TRITON
         or not qkv.is_cuda
@@ -422,7 +452,6 @@ def _try_fused_qkv_patch_prep(
     pass_pow2 = 1 << (pass_dim - 1).bit_length() if has_pass else 1
 
     qp_rot = torch.empty((1, num_heads, n_p, head_dim), device=qkv.device, dtype=qkv.dtype)
-    qp_reg = torch.empty_like(qp_rot)
     kp_rot = torch.empty_like(qp_rot)
     vp = torch.empty_like(qp_rot)
     kp_norm = torch.empty((1, n_p, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
@@ -433,10 +462,7 @@ def _try_fused_qkv_patch_prep(
         qkv,
         cos_full_2d,
         sin_full_2d,
-        cos_qreg_2d,
-        sin_qreg_2d,
         qp_rot,
-        qp_reg,
         kp_rot,
         vp,
         kp_norm,
@@ -459,11 +485,13 @@ def _try_fused_qkv_patch_prep(
         has_pass=has_pass,
         num_warps=4,
     )
-    return qp_rot, qp_reg, kp_rot, vp, kp_norm
+    return qp_rot, kp_rot, vp, kp_norm
 
 
 def _try_fused_reg_prep(
     qkv: torch.Tensor,
+    cos_anc_2d: torch.Tensor,
+    sin_anc_2d: torch.Tensor,
     *,
     n_p: int,
     gh: int,
@@ -473,7 +501,7 @@ def _try_fused_reg_prep(
     eps_q: float,
     eps_k: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Fuse register Q/K unit-RMSNorm, grid layout pack, and SDPA tail fill."""
+    """Fuse register Q/K unit-RMSNorm, anchor-RoPE grid pack, and unrotated SDPA tail fill."""
     if (
         not HAS_TRITON
         or not qkv.is_cuda
@@ -486,8 +514,15 @@ def _try_fused_reg_prep(
         return None
     _, _, num_heads, three_d = qkv.shape
     head_dim = three_d // 3
-    if head_dim not in (64, 128):
+    rot_dim = cos_anc_2d.shape[-1]
+    if head_dim not in (64, 128) or rot_dim <= 0 or rot_dim > head_dim or rot_dim % 2 != 0:
         return None
+
+    rot_half = rot_dim // 2
+    rot_pow2 = 1 << (rot_half - 1).bit_length()
+    pass_dim = head_dim - rot_dim
+    has_pass = pass_dim > 0
+    pass_pow2 = 1 << (pass_dim - 1).bit_length() if has_pass else 1
 
     n_g = gh * gw
     r_pow2 = max(2, 1 << (n_s - 1).bit_length())
@@ -502,6 +537,8 @@ def _try_fused_reg_prep(
     vr_flat = vr_grid.view(num_heads, n_g, n_s, head_dim)
     _qkv_reg_norm_grid_kernel[(n_g, num_heads)](
         qkv_reg,
+        cos_anc_2d,
+        sin_anc_2d,
         qr_sdpa,
         kr_flat,
         vr_flat,
@@ -509,6 +546,7 @@ def _try_fused_reg_prep(
         v_sdpa,
         qkv_reg.stride(0),
         qkv_reg.stride(1),
+        cos_anc_2d.stride(0),
         qr_sdpa.stride(0),
         qr_sdpa.stride(1),
         qr_sdpa.stride(2),
@@ -524,6 +562,11 @@ def _try_fused_reg_prep(
         eps_k,
         r_pow2=r_pow2,
         head_dim=head_dim,
+        rot_half=rot_half,
+        rot_pow2=rot_pow2,
+        pass_dim=pass_dim,
+        pass_pow2=pass_pow2,
+        has_pass=has_pass,
         num_warps=2,
     )
     return qr_sdpa, kr_grid, vr_grid, k_sdpa, v_sdpa
@@ -846,12 +889,12 @@ class _WindowRegisterTransformerBlock(nn.Module):
         nx_in: torch.Tensor | None,
         cos_full: torch.Tensor,
         sin_full: torch.Tensor,
-        cos_qreg: torch.Tensor,
-        sin_qreg: torch.Tensor,
+        cos_anc: torch.Tensor,
+        sin_anc: torch.Tensor,
         cos_full_2d: torch.Tensor,
         sin_full_2d: torch.Tensor,
-        cos_qreg_2d: torch.Tensor,
-        sin_qreg_2d: torch.Tensor,
+        cos_anc_2d: torch.Tensor,
+        sin_anc_2d: torch.Tensor,
         cos_tile: torch.Tensor,
         sin_tile: torch.Tensor,
         cos_tile_2d: torch.Tensor,
@@ -886,18 +929,18 @@ class _WindowRegisterTransformerBlock(nn.Module):
                 qkv,
                 cos_full_2d,
                 sin_full_2d,
-                cos_qreg_2d,
-                sin_qreg_2d,
                 n_p=n_p,
                 eps_q=float(attn.norm_q.eps),
                 eps_k=float(attn.norm_k.eps),
             )
 
         if fused_prep is not None:
-            qp_rot, qp_reg, kp_rot, vp, kp_n = fused_prep
+            qp_rot, kp_rot, vp, kp_n = fused_prep
             n_box = flat_box_idx.shape[0] // n_g
             reg_prep = _try_fused_reg_prep(
                 qkv,
+                cos_anc_2d,
+                sin_anc_2d,
                 n_p=n_p,
                 gh=gh,
                 gw=gw,
@@ -916,7 +959,6 @@ class _WindowRegisterTransformerBlock(nn.Module):
                 )
                 win3d_clamped_gridreg_attn_into(
                     qp_rot,
-                    qp_reg,
                     kp_rot,
                     vp,
                     kr_grid,
@@ -930,7 +972,7 @@ class _WindowRegisterTransformerBlock(nn.Module):
                     win_w=win_w,
                     bilinear=bilinear,
                 )
-                del qp_rot, qp_reg, kp_rot, kr_grid, vr_grid
+                del qp_rot, kp_rot, kr_grid, vr_grid
 
                 box_ok = _try_fused_reg_box_gather_rope(
                     kp_n,
@@ -974,8 +1016,13 @@ class _WindowRegisterTransformerBlock(nn.Module):
             kr_n = attn.norm_k(kr_raw.float()).to(kr_raw.dtype)
             del reg_qkv, qr_raw, kr_raw
 
+            kr_rot = _apply_rope_inline(
+                kr_n.view(batch_size, n_g, n_s, attn.heads, attn.dim_head),
+                cos_anc.unsqueeze(2),
+                sin_anc.unsqueeze(2),
+            )
             kr_grid = (
-                kr_n.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
+                kr_rot.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
             )
             vr_grid = (
                 vr_all.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
@@ -988,7 +1035,6 @@ class _WindowRegisterTransformerBlock(nn.Module):
             )
             win3d_clamped_gridreg_attn_into(
                 qp_rot,
-                qp_reg,
                 kp_rot,
                 vp,
                 kr_grid,
@@ -1002,7 +1048,7 @@ class _WindowRegisterTransformerBlock(nn.Module):
                 win_w=win_w,
                 bilinear=bilinear,
             )
-            del qp_rot, qp_reg, kp_rot, kr_grid, vr_grid
+            del qp_rot, kp_rot, kr_grid, vr_grid, kr_rot
 
             kp_box = _apply_rope_inline(
                 kp_n[:, flat_box_idx].view(batch_size * n_g, n_box, attn.heads, attn.dim_head),
@@ -1036,14 +1082,17 @@ class _WindowRegisterTransformerBlock(nn.Module):
         qp_rot = _apply_rope_inline(qp_n, cos_full, sin_full).transpose(1, 2).contiguous()
         kp_rot = _apply_rope_inline(kp_n, cos_full, sin_full).transpose(1, 2).contiguous()
         vp = vp_all.transpose(1, 2).contiguous()
-        qp_reg = _apply_rope_inline(qp_n, cos_qreg, sin_qreg).transpose(1, 2).contiguous()
 
-        kr_grid = kr_n.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
+        kr_rot = _apply_rope_inline(
+            kr_n.view(batch_size, n_g, n_s, attn.heads, attn.dim_head),
+            cos_anc.unsqueeze(2),
+            sin_anc.unsqueeze(2),
+        )
+        kr_grid = kr_rot.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
         vr_grid = vr_all.view(batch_size, gh, gw, n_s, attn.heads, attn.dim_head).permute(0, 4, 1, 2, 3, 5).contiguous()
 
         out_p = win3d_clamped_gridreg_op(
             qp_rot,
-            qp_reg,
             kp_rot,
             vp,
             kr_grid,
@@ -1101,12 +1150,12 @@ class _WindowRegisterTransformerBlock(nn.Module):
         hidden: torch.Tensor,
         cos_full: torch.Tensor,
         sin_full: torch.Tensor,
-        cos_qreg: torch.Tensor,
-        sin_qreg: torch.Tensor,
+        cos_anc: torch.Tensor,
+        sin_anc: torch.Tensor,
         cos_full_2d: torch.Tensor,
         sin_full_2d: torch.Tensor,
-        cos_qreg_2d: torch.Tensor,
-        sin_qreg_2d: torch.Tensor,
+        cos_anc_2d: torch.Tensor,
+        sin_anc_2d: torch.Tensor,
         cos_tile: torch.Tensor,
         sin_tile: torch.Tensor,
         cos_tile_2d: torch.Tensor,
@@ -1133,12 +1182,12 @@ class _WindowRegisterTransformerBlock(nn.Module):
             nx_in,
             cos_full,
             sin_full,
-            cos_qreg,
-            sin_qreg,
+            cos_anc,
+            sin_anc,
             cos_full_2d,
             sin_full_2d,
-            cos_qreg_2d,
-            sin_qreg_2d,
+            cos_anc_2d,
+            sin_anc_2d,
             cos_tile,
             sin_tile,
             cos_tile_2d,
@@ -1311,14 +1360,13 @@ class _WindowRegisterRunner:
         ids_full = torch.stack(torch.meshgrid(ct, cy_full, cx_full, indexing="ij"), dim=-1).flatten(0, 2).unsqueeze(0)
         cos_full, sin_full = dec.pos_embed(ids_full)
 
-        yy = torch.arange(h_lat, dtype=torch.float32, device=device)
-        xx = torch.arange(w_lat, dtype=torch.float32, device=device)
-        ngy = torch.argmin((yy[:, None] - gy_centers[None, :]).abs(), dim=1)
-        ngx = torch.argmin((xx[:, None] - gx_centers[None, :]).abs(), dim=1)
-        cy_reg = (yy - gy_centers[ngy]) * (2.0 / _DEFAULT_TILE_LATENT)
-        cx_reg = (xx - gx_centers[ngx]) * (2.0 / _DEFAULT_TILE_LATENT)
-        ids_qreg = torch.stack(torch.meshgrid(ct, cy_reg, cx_reg, indexing="ij"), dim=-1).flatten(0, 2).unsqueeze(0)
-        cos_qreg, sin_qreg = dec.pos_embed(ids_qreg)
+        # Exact anchor spatial RoPE coordinates (0, cy_anchor[g], cx_anchor[g]) so
+        # cy_full[y] - cy_anchor[g] == cy_tile[y - y0_g] to machine precision.
+        cy_anchor = (gy_centers + 0.5 - h_lat / 2.0) * (2.0 / _DEFAULT_TILE_LATENT)
+        cx_anchor = (gx_centers + 0.5 - w_lat / 2.0) * (2.0 / _DEFAULT_TILE_LATENT)
+        gy_mesh, gx_mesh = torch.meshgrid(cy_anchor, cx_anchor, indexing="ij")
+        ids_anc = torch.stack([torch.zeros_like(gy_mesh), gy_mesh, gx_mesh], dim=-1).flatten(0, 1).unsqueeze(0)
+        cos_anc, sin_anc = dec.pos_embed(ids_anc)
 
         tile_h = min(_DEFAULT_TILE_LATENT, h_lat)
         tile_w = min(_DEFAULT_TILE_LATENT, w_lat)
@@ -1340,6 +1388,7 @@ class _WindowRegisterRunner:
         flat_box_idx = torch.stack(box_idx_list, dim=0).reshape(-1)
 
         n_p = t_lat * h_lat * w_lat
+        n_g = gh * gw
         entry = {
             "gh": gh,
             "gw": gw,
@@ -1347,12 +1396,12 @@ class _WindowRegisterRunner:
             "gx_centers": gx_centers,
             "cos_full": cos_full,
             "sin_full": sin_full,
-            "cos_qreg": cos_qreg,
-            "sin_qreg": sin_qreg,
+            "cos_anc": cos_anc,
+            "sin_anc": sin_anc,
             "cos_full_2d": cos_full.reshape(n_p, -1).contiguous(),
             "sin_full_2d": sin_full.reshape(n_p, -1).contiguous(),
-            "cos_qreg_2d": cos_qreg.reshape(n_p, -1).contiguous(),
-            "sin_qreg_2d": sin_qreg.reshape(n_p, -1).contiguous(),
+            "cos_anc_2d": cos_anc.reshape(n_g, -1).contiguous(),
+            "sin_anc_2d": sin_anc.reshape(n_g, -1).contiguous(),
             "cos_tile": cos_tile,
             "sin_tile": sin_tile,
             "cos_tile_2d": cos_tile.reshape(t_lat * tile_h * tile_w, -1).contiguous(),
@@ -1407,12 +1456,12 @@ class _WindowRegisterRunner:
                 hidden,
                 geom["cos_full"],
                 geom["sin_full"],
-                geom["cos_qreg"],
-                geom["sin_qreg"],
+                geom["cos_anc"],
+                geom["sin_anc"],
                 geom["cos_full_2d"],
                 geom["sin_full_2d"],
-                geom["cos_qreg_2d"],
-                geom["sin_qreg_2d"],
+                geom["cos_anc_2d"],
+                geom["sin_anc_2d"],
                 geom["cos_tile"],
                 geom["sin_tile"],
                 geom["cos_tile_2d"],
