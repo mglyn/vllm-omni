@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from vllm_omni.diffusion.models.minimax_h3.image_vae import resolve_h3_image_winvae_config
 from vllm_omni.diffusion.models.minimax_h3.vae import _resolve_winvae_config
 from vllm_omni.diffusion.models.minimax_h3.winvae import attention as winvae_attention
 from vllm_omni.diffusion.models.minimax_h3.winvae.attention import (
@@ -34,6 +35,11 @@ from vllm_omni.diffusion.models.minimax_h3.winvae.decoder import (
     merge_split_halo_strips,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
+)
+from vllm_omni.diffusion.models.minimax_h3.winvae.image_decoder import (
+    _validate_vit2d_decoder_contract,
+    _WinVAEImageRunner,
+    install_h3_image_winvae,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -618,3 +624,108 @@ def test_deblock_patch_edges_2d_smooth_step_sharp_edge_and_temporal_independence
     small = torch.randn((1, 3, 2, 16, 16), dtype=torch.float32)
     assert torch.equal(deblock_patch_edges_2d(small, patch_size=16), small)
     assert torch.equal(deblock_patch_edges_2d(corrupted, patch_size=16, strength=0.0), corrupted)
+
+
+class _DummyImageDecoder(nn.Module):
+    def __init__(self, *, dim_head: int = 64, num_reg: int = 4) -> None:
+        super().__init__()
+        heads = 2
+        dim = heads * dim_head
+        self.patch_size = 16
+        self.register_tokens = nn.Parameter(torch.zeros(1, num_reg, dim))
+        self.x_embedder = nn.Linear(4, dim)
+        self.transformer_blocks = nn.ModuleList([_DummyBlock(heads=heads, dim_head=dim_head)])
+        self.norm_out = nn.LayerNorm(dim)
+        self.proj_out = nn.Linear(dim, 3 * 16 * 16)
+
+    def pos_embed(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len, _ = ids.shape
+        cos = torch.ones(batch_size, seq_len, 1, 32, device=ids.device, dtype=torch.float32)
+        sin = torch.zeros(batch_size, seq_len, 1, 32, device=ids.device, dtype=torch.float32)
+        return cos, sin
+
+
+class _DummyImageVAE(nn.Module):
+    def __init__(self, *, dim_head: int = 64) -> None:
+        super().__init__()
+        self.decoder_tiling = True
+        self.post_quant_conv = nn.Conv2d(4, 4, 1)
+        self.decoder = _DummyImageDecoder(dim_head=dim_head)
+        self.register_buffer("latents_mean", torch.zeros(1, 4, 1, 1, 1))
+        self.register_buffer("latents_std", torch.ones(1, 4, 1, 1, 1))
+        self.register_buffer("pixel_mean", torch.zeros(1, 3, 1, 1))
+        self.register_buffer("pixel_std", torch.ones(1, 3, 1, 1))
+        self.reference_calls = 0
+
+    @property
+    def device(self) -> torch.device:
+        return self.post_quant_conv.weight.device
+
+    def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
+        del dtype
+
+    def decode_latent(
+        self,
+        latent: torch.Tensor,
+        *,
+        group=None,
+        use_cuda_graph: bool = False,
+    ) -> torch.Tensor:
+        del group, use_cuda_graph
+        self.reference_calls += 1
+        return torch.zeros(1, 3, latent.shape[-2] * 16, latent.shape[-1] * 16, dtype=torch.float32)
+
+
+def test_image_winvae_config_contract_and_rope_identity(monkeypatch) -> None:
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_GRID_STRIDE", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_HALO_LAT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_H3_WINVAE_DEBLOCK_16PX", raising=False)
+    assert resolve_h3_image_winvae_config({}) is None
+
+    # Default image grid_stride is 8 (finer anchor grid for 2K/4K single-frame fidelity).
+    assert resolve_h3_image_winvae_config({"image_vae_winvae": True}) == WinVAEConfig(
+        grid_stride=8, halo_lat=4, deblock_16px=True
+    )
+    monkeypatch.setenv("VLLM_OMNI_H3_WINVAE", "1")
+    assert resolve_h3_image_winvae_config({"image_vae_winvae": False}) is None
+    assert resolve_h3_image_winvae_config({}) == WinVAEConfig(grid_stride=8, halo_lat=4, deblock_16px=True)
+
+    with pytest.raises(ValueError, match="must be a boolean"):
+        resolve_h3_image_winvae_config({"image_vae_winvae": "1"})
+    with pytest.raises(ValueError, match="must be an int"):
+        resolve_h3_image_winvae_config({"image_vae_winvae": True, "image_vae_winvae_grid_stride": True})
+
+    valid = _DummyImageVAE()
+    assert _validate_vit2d_decoder_contract(valid)
+    assert not _validate_vit2d_decoder_contract(_DummyImageVAE(dim_head=32))
+    assert install_h3_image_winvae(valid, device=torch.device("cpu")) is False
+    assert not getattr(valid, "_omni_h3_image_winvae_installed", False)
+
+    # Exact 2D anchor RoPE coordinate identity.
+    recorded_ids: list[torch.Tensor] = []
+    orig_pos = valid.decoder.pos_embed
+
+    def _rec_pos(ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        recorded_ids.append(ids.detach().clone())
+        return orig_pos(ids)
+
+    valid.decoder.pos_embed = _rec_pos
+    runner = _WinVAEImageRunner(valid, valid.decode_latent, WinVAEConfig(grid_stride=8, window_size=16))
+    geom = runner._get_geometry(h_lat=128, w_lat=128, device=torch.device("cpu"))
+    ids_full, ids_anc, ids_tile = recorded_ids
+    ys, xs, _, _ = build_grid_anchors(128, 128, grid_stride=8, tile_lat=16)
+    cy_full = ids_full.reshape(128, 128, 2)[:, 0, 0]
+    cx_full = ids_full.reshape(128, 128, 2)[0, :, 1]
+    anc = ids_anc.reshape(geom["gh"], geom["gw"], 2)
+    cy_tile = ids_tile.reshape(16, 16, 2)[:, 0, 0]
+    cx_tile = ids_tile.reshape(16, 16, 2)[0, :, 1]
+    for i, y0 in enumerate(ys):
+        assert torch.allclose(cy_full[y0 : y0 + 16] - anc[i, 0, 0], cy_tile, atol=1e-6)
+    for j, x0 in enumerate(xs):
+        assert torch.allclose(cx_full[x0 : x0 + 16] - anc[0, j, 1], cx_tile, atol=1e-6)
+
+    # Small / CPU latents fall back cleanly to reference decode_latent.
+    out = runner.decode_latent(torch.randn(1, 4, 1, 16, 16))
+    assert valid.reference_calls == 1
+    assert out.shape == (1, 3, 256, 256)

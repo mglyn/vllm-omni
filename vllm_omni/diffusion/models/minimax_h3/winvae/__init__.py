@@ -26,6 +26,7 @@ from .decoder import (
     merge_split_halo_grid_2d,
     merge_split_halo_strips,
 )
+from .image_decoder import install_h3_image_winvae
 
 __all__ = [
     "PYTORCH_FALLBACK_BACKEND",
@@ -38,6 +39,7 @@ __all__ = [
     "compute_split_halo_slices",
     "deblock_patch_edges_2d",
     "has_accelerated_win3d_attention_backend",
+    "install_h3_image_winvae",
     "install_h3_winvae",
     "make_triton_win3d_backend",
     "merge_split_halo_grid_2d",

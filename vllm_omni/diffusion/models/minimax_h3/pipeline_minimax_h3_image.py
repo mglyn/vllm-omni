@@ -71,11 +71,12 @@ from .denoise_loop import (
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
-from .image_vae import MiniMaxH3ImageVAE
+from .image_vae import MiniMaxH3ImageVAE, resolve_h3_image_winvae_config
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .winvae import install_h3_image_winvae
 
 logger = init_logger(__name__)
 
@@ -512,6 +513,9 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        image_winvae_cfg = resolve_h3_image_winvae_config(additional)
+        if image_winvae_cfg is not None:
+            install_h3_image_winvae(self.vae, device=self.device, config=image_winvae_cfg)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )

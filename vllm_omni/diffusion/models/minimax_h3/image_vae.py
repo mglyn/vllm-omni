@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,13 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.platforms import current_omni_platform
 
+from .winvae import WinVAEConfig
+
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
+_IMAGE_WINVAE_ENV = "VLLM_OMNI_H3_WINVAE"
+_IMAGE_WINVAE_GRID_STRIDE_ENV = "VLLM_OMNI_H3_WINVAE_GRID_STRIDE"
+_IMAGE_WINVAE_HALO_LAT_ENV = "VLLM_OMNI_H3_WINVAE_HALO_LAT"
+_IMAGE_WINVAE_DEBLOCK_16PX_ENV = "VLLM_OMNI_H3_WINVAE_DEBLOCK_16PX"
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -642,4 +649,52 @@ class _TileGraphs:
         return outputs
 
 
-__all__ = ["MINIMAX_H3_IMAGE_VAE_RATIO", "MiniMaxH3ImageVAE"]
+def resolve_h3_image_winvae_config(additional: Mapping[str, Any] | None = None) -> WinVAEConfig | None:
+    """Resolve opt-in Image WinVAE settings from ``additional_config`` or env."""
+    cfg = additional or {}
+
+    if "image_vae_winvae" in cfg:
+        enabled = cfg["image_vae_winvae"]
+        if not isinstance(enabled, bool):
+            raise ValueError("MiniMax H3 additional_config.image_vae_winvae must be a boolean")
+    else:
+        raw_env = os.environ.get(_IMAGE_WINVAE_ENV, "0").strip().lower()
+        enabled = raw_env in ("1", "true", "yes", "on")
+
+    if not enabled:
+        return None
+
+    if "image_vae_winvae_grid_stride" in cfg:
+        grid_stride = cfg["image_vae_winvae_grid_stride"]
+        if isinstance(grid_stride, bool) or not isinstance(grid_stride, int):
+            raise ValueError("MiniMax H3 additional_config.image_vae_winvae_grid_stride must be an int")
+    else:
+        raw_stride = os.environ.get(_IMAGE_WINVAE_GRID_STRIDE_ENV, "8").strip()
+        try:
+            grid_stride = int(raw_stride)
+        except ValueError as exc:
+            raise ValueError(f"{_IMAGE_WINVAE_GRID_STRIDE_ENV} must be an integer, got {raw_stride!r}") from exc
+
+    if "image_vae_winvae_halo_lat" in cfg:
+        halo_lat = cfg["image_vae_winvae_halo_lat"]
+        if isinstance(halo_lat, bool) or not isinstance(halo_lat, int):
+            raise ValueError("MiniMax H3 additional_config.image_vae_winvae_halo_lat must be an int")
+    else:
+        raw_halo = os.environ.get(_IMAGE_WINVAE_HALO_LAT_ENV, "4").strip()
+        try:
+            halo_lat = int(raw_halo)
+        except ValueError as exc:
+            raise ValueError(f"{_IMAGE_WINVAE_HALO_LAT_ENV} must be an integer, got {raw_halo!r}") from exc
+
+    if "image_vae_winvae_deblock_16px" in cfg:
+        deblock_16px = cfg["image_vae_winvae_deblock_16px"]
+        if not isinstance(deblock_16px, bool):
+            raise ValueError("MiniMax H3 additional_config.image_vae_winvae_deblock_16px must be a boolean")
+    else:
+        raw_deblock = os.environ.get(_IMAGE_WINVAE_DEBLOCK_16PX_ENV, "1").strip().lower()
+        deblock_16px = raw_deblock not in ("", "0", "false", "no", "off")
+
+    return WinVAEConfig(grid_stride=grid_stride, halo_lat=halo_lat, deblock_16px=deblock_16px)
+
+
+__all__ = ["MINIMAX_H3_IMAGE_VAE_RATIO", "MiniMaxH3ImageVAE", "resolve_h3_image_winvae_config"]

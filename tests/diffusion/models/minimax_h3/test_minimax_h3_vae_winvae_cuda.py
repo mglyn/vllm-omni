@@ -10,15 +10,18 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
 from vllm_omni.diffusion.models.minimax_h3.winvae.attention import (
     resolve_win3d_attention_backend,
     win3d_clamped_gridreg_attn_into,
 )
 from vllm_omni.diffusion.models.minimax_h3.winvae.decoder import (
+    WinVAEConfig,
     build_grid_anchors,
     win3d_clamped_gridreg_op,
     win3d_clamped_gridreg_reference,
 )
+from vllm_omni.diffusion.models.minimax_h3.winvae.image_decoder import _WinVAEImageRunner
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [
@@ -194,3 +197,44 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
         )
     assert out_fp32.dtype == torch.float32
     assert torch.allclose(out_fp32, ref_fp32, atol=1e-5, rtol=1e-5)
+
+
+def test_image_winvae_single_tile_exact_parity():
+    device = _require_cuda_triton()
+    torch.manual_seed(17)
+    cfg = {
+        "_class_name": "MiniMaxH3ImageVAE",
+        "vit_decoder_2d": True,
+        "latent_channels": 8,
+        "latents_mean": [0.0] * 8,
+        "latents_std": [1.0] * 8,
+        "vae_token_drop": 0,
+        "vae_decoder_tiling": 1,
+        "vae_tile_size": 256,
+        "vae_tile_overlap_min": 64,
+        "vit_decoder_kwargs": {
+            "heads": 4,
+            "dim_head": 64,
+            "num_layers": 2,
+            "rope_dim_ratio": 0.5,
+            "rope_theta": 100.0,
+            "eps": 1e-5,
+            "num_register_tokens": 4,
+        },
+    }
+    vae = MiniMaxH3ImageVAE(cfg).eval().to(device)
+    with torch.no_grad():
+        for blk in vae.decoder.transformer_blocks:
+            blk.scale1.fill_(0.1)
+            blk.scale2.fill_(0.1)
+    runner = _WinVAEImageRunner(vae, vae.decode_latent, WinVAEConfig(grid_stride=8, deblock_16px=False))
+    z = torch.randn(1, 8, 1, 16, 16, device=device, dtype=torch.float32) * 0.5
+    with torch.inference_mode():
+        ref = vae.decode_latent(z, use_cuda_graph=False)
+        vae.prepare_decoder_weights(torch.bfloat16)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+            raw_dec = runner._decode_single_frame(z.squeeze(2))
+            actual = (raw_dec * vae.pixel_std.to(raw_dec.dtype) + vae.pixel_mean.to(raw_dec.dtype)).float().clamp_(0, 1)
+    assert actual.shape == ref.shape
+    assert (actual - ref).abs().max().item() < 5e-2
+    assert (actual - ref).abs().mean().item() < 5e-3

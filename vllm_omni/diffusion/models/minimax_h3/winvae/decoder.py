@@ -863,16 +863,18 @@ def _apply_rope_inline(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
 class _WinVAETransformerBlock(nn.Module):
     """Eager-optimized and compile-friendly wrapper around one remote H3 ViT3DDecoder block."""
 
-    def __init__(self, block: nn.Module) -> None:
+    def __init__(self, block: nn.Module, *, force_silu_and_mul: bool = False) -> None:
         super().__init__()
         self.block = block
         ff = getattr(block, "ff", None)
         w1 = getattr(ff, "w1", None)
         w2 = getattr(ff, "w2", None)
+        is_gated_silu = force_silu_and_mul or (
+            getattr(ff, "use_gated", False) and isinstance(getattr(ff, "act_fn", None), nn.SiLU)
+        )
         self._use_silu_and_mul = bool(
             isinstance(ff, nn.Module)
-            and getattr(ff, "use_gated", False)
-            and isinstance(getattr(ff, "act_fn", None), nn.SiLU)
+            and is_gated_silu
             and isinstance(w1, nn.Linear)
             and isinstance(w2, nn.Linear)
             and w1.out_features == 2 * w2.in_features
@@ -1147,7 +1149,8 @@ class _WinVAETransformerBlock(nn.Module):
                 del w1_out
                 return blk.ff.w2(act)
             gate, up = w1_out.chunk(2, dim=-1)
-            return blk.ff.w2(blk.ff.act_fn(gate) * up)
+            act_fn = getattr(blk.ff, "act_fn", F.silu)
+            return blk.ff.w2(act_fn(gate) * up)
         return blk.ff(nx)
 
     def forward(
@@ -1211,7 +1214,7 @@ class _WinVAETransformerBlock(nn.Module):
             bilinear,
         )
         del nx_in
-        use_scale = bool(getattr(blk, "use_scale", False))
+        use_scale = bool(getattr(blk, "use_scale", getattr(blk, "scale1", None) is not None))
         compiling = torch.compiler.is_compiling()
         scale1 = getattr(blk, "scale1", None) if use_scale else None
         out_dt = compute_dtype if compute_dtype is not None else a_out.dtype
