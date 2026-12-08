@@ -729,3 +729,9 @@ def test_image_winvae_config_contract_and_rope_identity(monkeypatch) -> None:
     out = runner.decode_latent(torch.randn(1, 4, 1, 16, 16))
     assert valid.reference_calls == 1
     assert out.shape == (1, 3, 256, 256)
+
+
+def test_sm90_cute_backend_rejects_cpu_device() -> None:
+    from vllm_omni.diffusion.models.minimax_h3.winvae.attention_sm90 import supports_cuda_sm90_cute
+
+    assert supports_cuda_sm90_cute(torch.device("cpu")) is False

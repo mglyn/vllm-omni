@@ -19,8 +19,15 @@ bit-exact fused operators:
   split-halo multi-GPU `group` parallelism.
 - `attention.py`: Hardware-pluggable 3D clamped `16x16xT` sliding-window + Exact-RoPE
   4-anchor smoothstep `log(w)` grid-register attention registry (`WIN3D_ATTENTION_BACKENDS`),
-  including SM80 Triton (`cuda_sm80_triton`), cross-GPU Triton (`triton_generic`), and a
-  memory-safe pure-PyTorch fallback (`PYTORCH_FALLBACK_BACKEND`).
+  including Hopper SM90 CuTe DSL (`cuda_sm90_cute_tma`), SM80 Triton (`cuda_sm80_triton`),
+  cross-GPU Triton (`triton_generic`), and a memory-safe pure-PyTorch fallback
+  (`PYTORCH_FALLBACK_BACKEND`).
+- `attention_sm90.py`: Self-contained optional Hopper SM90 (`sm_90a`) JIT-compiled CuTe DSL
+  3-warpgroup warp-specialized `WGMMA + 4D TMA` backend (`cuda_sm90_cute_tma`, 0 spills,
+  dual-overlapped FA3 pipelining, Exact-RoPE 4-anchor smoothstep `log2(w)` registers).
+  Automatically skipped when `nvidia-cutlass-dsl` is absent or
+  `VLLM_OMNI_DISABLE_H3_SM90_CUTE=1`, and falls through cleanly to Triton for `t_lat == 1`
+  2D chunks or unsupported layouts.
 - `deblock.py`: Pure-spatial, per-frame vectorized `16px` patch-edge coherent deblocking
   (`deblock_patch_edges_2d`, `deblock_16px=True`) with automatic `transform_rev.std` scale
   alignment and zero temporal mixing across frames.

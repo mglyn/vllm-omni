@@ -117,7 +117,7 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
     device = _require_cuda_triton()
     backend = resolve_win3d_attention_backend(device)
     assert backend.is_accelerated
-    assert backend.name in ("cuda_sm80_triton", "triton_generic")
+    assert backend.name in ("cuda_sm90_cute_tma", "cuda_sm80_triton", "triton_generic")
 
     torch.manual_seed(11)
     t_lat, h_lat, w_lat, heads, dim = 2, 18, 20, 4, 64
@@ -238,3 +238,57 @@ def test_image_winvae_single_tile_exact_parity():
     assert actual.shape == ref.shape
     assert (actual - ref).abs().max().item() < 5e-2
     assert (actual - ref).abs().mean().item() < 5e-3
+
+
+@pytest.mark.parametrize("t_lat", [1, 5, 6, 7])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_win3d_all_temporal_schedules_and_batching(t_lat: int, batch_size: int):
+    device = _require_cuda_triton()
+    torch.manual_seed(100 + t_lat * 10 + batch_size)
+
+    h_lat, w_lat, heads, dim = 30, 34, 4, 64
+    n_p = t_lat * h_lat * w_lat
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=12, tile_lat=16, device=device)
+    gh, gw = len(gy), len(gx)
+
+    qp_rot = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
+    kp_rot = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
+    vp = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=torch.float16) * 0.5
+    kr_grid = torch.randn(batch_size, heads, gh, gw, 5, dim, device=device, dtype=torch.float16) * 0.5
+    vr_grid = torch.randn(batch_size, heads, gh, gw, 5, dim, device=device, dtype=torch.float16) * 0.5
+
+    out_bnhd = torch.empty((batch_size, n_p, heads, dim), device=device, dtype=torch.float16)
+    with torch.inference_mode():
+        actual = win3d_clamped_gridreg_op(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, True)
+        win3d_clamped_gridreg_attn_into(
+            qp_rot,
+            kp_rot,
+            vp,
+            kr_grid,
+            vr_grid,
+            gy,
+            gx,
+            out_bnhd,
+            t_lat=t_lat,
+            h_lat=h_lat,
+            w_lat=w_lat,
+            win_w=16,
+            bilinear=True,
+        )
+        expected = win3d_clamped_gridreg_reference(
+            qp_rot,
+            kp_rot,
+            vp,
+            kr_grid,
+            vr_grid,
+            gy,
+            gx,
+            t_lat=t_lat,
+            h_lat=h_lat,
+            w_lat=w_lat,
+            win_w=16,
+            bilinear=True,
+        )
+
+    assert (actual.float() - expected.float()).abs().max().item() < 5e-3
+    assert (out_bnhd.float() - expected.transpose(1, 2).float()).abs().max().item() < 5e-3
