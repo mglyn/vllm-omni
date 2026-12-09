@@ -729,3 +729,25 @@ def test_image_winvae_config_contract_and_rope_identity(monkeypatch) -> None:
     out = runner.decode_latent(torch.randn(1, 4, 1, 16, 16))
     assert valid.reference_calls == 1
     assert out.shape == (1, 3, 256, 256)
+
+
+def test_sm90_triton_backend_cpu_rejection_and_tile_selection(monkeypatch: pytest.MonkeyPatch):
+    from vllm_omni.diffusion.models.minimax_h3.winvae.attention_sm90 import (
+        _select_sm90_triton_tile,
+        supports_cuda_sm90_triton,
+        win3d_sm90_triton_forward,
+    )
+
+    assert not supports_cuda_sm90_triton(torch.device("cpu"))
+    monkeypatch.setenv("VLLM_OMNI_DISABLE_H3_SM90_TRITON", "1")
+    assert not supports_cuda_sm90_triton(torch.device("cpu"))
+    assert _select_sm90_triton_tile(7) == (7, 3, 3)
+    assert _select_sm90_triton_tile(6) == (6, 5, 2)
+    assert _select_sm90_triton_tile(5) == (5, 4, 3)
+    assert _select_sm90_triton_tile(4) == (4, 4, 4)
+    assert _select_sm90_triton_tile(8) == (8, 2, 4)
+
+    z = torch.randn(1, 2, 16, 64)
+    kr = torch.randn(1, 2, 1, 1, 5, 64)
+    c = torch.tensor([7.5])
+    assert win3d_sm90_triton_forward(z, z, z, kr, kr, c, c, 2, 4, 2, 16, True) is None

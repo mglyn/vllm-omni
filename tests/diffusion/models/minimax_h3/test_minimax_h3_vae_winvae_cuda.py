@@ -117,7 +117,7 @@ def test_cuda_backend_resolution_into_and_fp32_fallback():
     device = _require_cuda_triton()
     backend = resolve_win3d_attention_backend(device)
     assert backend.is_accelerated
-    assert backend.name in ("cuda_sm80_triton", "triton_generic")
+    assert backend.name in ("cuda_sm90_triton", "cuda_sm80_triton", "triton_generic")
 
     torch.manual_seed(11)
     t_lat, h_lat, w_lat, heads, dim = 2, 18, 20, 4, 64
@@ -238,3 +238,65 @@ def test_image_winvae_single_tile_exact_parity():
     assert actual.shape == ref.shape
     assert (actual - ref).abs().max().item() < 5e-2
     assert (actual - ref).abs().mean().item() < 5e-3
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(("t_lat", "h_lat", "w_lat"), [(5, 20, 22), (6, 20, 22), (7, 20, 22), (1, 20, 22)])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_sm90_triton_interior_first_parity_and_disable_env(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    t_lat: int,
+    h_lat: int,
+    w_lat: int,
+    batch_size: int,
+):
+    from vllm_omni.diffusion.models.minimax_h3.winvae.attention_sm90 import (
+        supports_cuda_sm90_triton,
+        win3d_sm90_triton_forward,
+        win3d_sm90_triton_forward_into,
+    )
+
+    device = _require_cuda_triton()
+    if not supports_cuda_sm90_triton(device):
+        pytest.skip("Hopper SM90 CUDA device is required")
+
+    torch.manual_seed(123)
+    heads, dim = 4, 64
+    n_p = t_lat * h_lat * w_lat
+    _, _, gy, gx = build_grid_anchors(h_lat, w_lat, grid_stride=12, tile_lat=16, device=device)
+    gh, gw = len(gy), len(gx)
+
+    qp_rot = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=dtype) * 0.5
+    kp_rot = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=dtype) * 0.5
+    vp = torch.randn(batch_size, heads, n_p, dim, device=device, dtype=dtype) * 0.5
+    kr_grid = torch.randn(batch_size, heads, gh, gw, 5, dim, device=device, dtype=dtype) * 0.5
+    vr_grid = torch.randn(batch_size, heads, gh, gw, 5, dim, device=device, dtype=dtype) * 0.5
+
+    if t_lat == 1:
+        assert (
+            win3d_sm90_triton_forward(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, True)
+            is None
+        )
+        return
+
+    with torch.inference_mode():
+        actual = win3d_sm90_triton_forward(qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat, h_lat, w_lat, 16, True)
+        assert actual is not None
+        out_bnhd = torch.empty((batch_size, n_p, heads, dim), device=device, dtype=dtype)
+        ok_into = win3d_sm90_triton_forward_into(
+            qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, out_bnhd, t_lat, h_lat, w_lat, 16, True
+        )
+        assert ok_into
+        expected = win3d_clamped_gridreg_reference(
+            qp_rot, kp_rot, vp, kr_grid, vr_grid, gy, gx, t_lat=t_lat, h_lat=h_lat, w_lat=w_lat, win_w=16, bilinear=True
+        )
+
+    tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    assert (actual.float() - expected.float()).abs().max().item() < tol
+    assert (out_bnhd.float() - expected.transpose(1, 2).float()).abs().max().item() < tol
+
+    if batch_size == 1 and t_lat == 7 and dtype == torch.float16:
+        monkeypatch.setenv("VLLM_OMNI_DISABLE_H3_SM90_TRITON", "1")
+        assert not supports_cuda_sm90_triton(device)
+        assert resolve_win3d_attention_backend(device).name == "triton_generic"
